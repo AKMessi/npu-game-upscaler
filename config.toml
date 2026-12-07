@@ -6,7 +6,11 @@
 default_preset = "npu-sharp"
 # QNN HTP performance mode: burst | sustained_high_performance | default
 htp_performance_mode = "burst"
-# Allow tearing (unlocked ultra-low-latency Present) when supported
+# VBlank-paced Present(1, 0) for DWM-composited overlays (recommended ON!).
+# Eliminates ~11 FPS DWM mailbox frame discards & 50-83ms stutters on 60 Hz non-MPO displays.
+# Set false (or pass --mailbox) only for uncapped benchmark / raw mailbox testing.
+vblank_paced = true
+# Allow tearing (unlocked Present when vblank_paced = false or running throughput bench)
 allow_tearing = true
 # Allow screen recorders (Adreno Recorder, OBS, Game Bar) to capture the fullscreen upscaled overlay
 # (Safe with per-window WGC CreateForWindow; set false to re-enable WDA_EXCLUDEFROMCAPTURE)

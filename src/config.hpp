@@ -32,6 +32,7 @@ struct HotkeyBinding {
 struct AppConfig {
     UpscalePreset default_preset = UpscalePreset::NpuSharp;
     std::string htp_performance_mode = "burst";
+    bool vblank_paced = true;
     bool allow_tearing = true;
     bool allow_screen_capture = true;
     float cursor_idle_hide_sec = 1.5f;

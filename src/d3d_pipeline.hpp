@@ -105,8 +105,14 @@ public:
     void reinitialize_device(const std::filesystem::path& shader_dir = {});
     bool is_device_removed() const noexcept;
 
-    // Creates ultra-low-latency DXGI 1.6 FLIP_DISCARD waitable tearing swapchain for overlay_hwnd.
-    void create_swap_chain(HWND overlay_hwnd, UINT disp_w, UINT disp_h, bool allow_tearing);
+    // Creates ultra-low-latency DXGI 1.6 FLIP_DISCARD waitable swapchain for overlay_hwnd.
+    // vblank_paced=true uses Present(1, 0) (FIFO=2) to eliminate DWM mailbox drops on layered overlays;
+    // vblank_paced=false uses Present(0, ALLOW_TEARING) for uncapped throughput benchmarks.
+    void create_swap_chain(HWND overlay_hwnd,
+                           UINT disp_w,
+                           UINT disp_h,
+                           bool allow_tearing,
+                           bool vblank_paced = true);
     void release_swap_chain() noexcept;
 
     // Ensures GPU pack/staging/unpack/history buffers match current client & NPU geometry.
@@ -133,10 +139,20 @@ public:
 
     // Win32 auto-reset event signaled the microsecond the NPU Worker Thread finishes a frame.
     HANDLE npu_done_event() const noexcept { return npu_done_event_; }
-    // Lock-free check: true when the Dedicated NPU Worker Thread has a completed frame ready to present.
+    // DXGI frame-latency waitable semaphore (signaled by DWM on VBlank when a backbuffer slot opens).
+    HANDLE present_waitable() const noexcept { return latency_waitable_; }
+    // Lock-free check: true when the Dedicated NPU Worker Thread has a completed frame.
     bool has_completed_npu() const noexcept {
         return npu_job_done_fast_.load(std::memory_order_acquire);
     }
+    // True when a completed NPU frame is queued or ready to be presented.
+    bool has_ready_present() const noexcept {
+        return ready_present_count_ > 0 || has_completed_npu();
+    }
+    // Semaphore-safe non-blocking check/tracking for DXGI frame-latency waitable object.
+    bool present_slot_acquired() const noexcept { return present_slot_acquired_; }
+    bool try_acquire_present_slot() noexcept;
+    void mark_present_slot_acquired() noexcept { present_slot_acquired_ = true; }
 
     // True if a slot is currently waiting on Adreno GPU Pack CS (main loop should arm 0.4ms poll timer).
     bool has_packing_slot() const noexcept;
@@ -186,6 +202,7 @@ public:
     UINT display_width() const noexcept { return disp_w_; }
     UINT display_height() const noexcept { return disp_h_; }
     bool tearing_supported() const noexcept { return tearing_supported_; }
+    bool vblank_paced() const noexcept { return vblank_paced_; }
     bool map_on_default_buffers() const noexcept { return map_on_default_buffers_; }
     bool uma_input_active() const noexcept { return uma_input_active_; }
     bool uma_output_active() const noexcept { return uma_output_active_; }
@@ -224,6 +241,7 @@ private:
     void compile_shaders(const std::filesystem::path& shader_dir);
     void ensure_npu_worker_started();
     void stop_npu_worker() noexcept;
+    void harvest_completed_npu();
     void refresh_present_retirements() noexcept;
     int find_free_slot(bool temporal_enabled) noexcept;
     void harvest_pack_timestamps() noexcept;
@@ -248,7 +266,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> backbuffer_rtv_;
     HANDLE latency_waitable_ = nullptr;
     HANDLE map_poll_timer_ = nullptr;
+    bool present_slot_acquired_ = false;
     bool tearing_supported_ = false;
+    bool vblank_paced_ = true;
     bool allow_tearing_ = true;
     bool map_on_default_buffers_ = false;
     bool uma_input_active_ = false;
@@ -317,6 +337,8 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID3D11Query>, kRingSize> pack_done_evt_;
     std::array<Microsoft::WRL::ComPtr<ID3D11Query>, kRingSize> present_done_evt_;
     std::array<AsyncSlot, kRingSize> slots_{};
+    std::array<int, kRingSize> ready_present_fifo_{{-1, -1, -1}};
+    int ready_present_count_ = 0;
     int next_slot_hint_ = 0;
     int prev_presented_slot_ = -1;
 

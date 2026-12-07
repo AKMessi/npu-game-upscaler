@@ -40,6 +40,7 @@ void test_config_and_hotkeys() {
         std::ofstream ofs(tmp);
         ofs << "[general]\n"
             << "default_preset = \"npu-quality\"\n"
+            << "vblank_paced = false\n"
             << "allow_tearing = false\n"
             << "allow_screen_capture = false\n"
             << "cursor_idle_hide_sec = 2.5\n"
@@ -55,7 +56,10 @@ void test_config_and_hotkeys() {
     std::filesystem::remove(tmp, ec);
 
     EXPECT(cfg.default_preset == UpscalePreset::NpuQuality);
+    EXPECT(cfg.vblank_paced == false);
     EXPECT(cfg.allow_tearing == false);
+    AppConfig default_cfg;
+    EXPECT(default_cfg.vblank_paced == true);
     EXPECT(cfg.allow_screen_capture == false);
     EXPECT(std::abs(cfg.cursor_idle_hide_sec - 2.5f) < 1e-4f);
     EXPECT(std::abs(cfg.rcas_sharpness - 0.55f) < 1e-4f);

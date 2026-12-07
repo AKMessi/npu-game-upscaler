@@ -256,6 +256,7 @@ AppConfig load_config(const std::filesystem::path& path) {
         if (section == "general" || section.empty()) {
             if (key == "default_preset") cfg.default_preset = parse_preset(unquote(val), cfg.default_preset);
             else if (key == "htp_performance_mode") cfg.htp_performance_mode = unquote(val);
+            else if (key == "vblank_paced") cfg.vblank_paced = parse_bool(val, cfg.vblank_paced);
             else if (key == "allow_tearing") cfg.allow_tearing = parse_bool(val, cfg.allow_tearing);
             else if (key == "allow_screen_capture") {
                 cfg.allow_screen_capture = parse_bool(val, cfg.allow_screen_capture);

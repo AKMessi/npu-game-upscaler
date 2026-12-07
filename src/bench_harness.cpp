@@ -535,10 +535,12 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
     report.disp_w = overlay.width();
     report.disp_h = overlay.height();
 
-    // 3. Initialize D3D11 pipeline + FLIP_DISCARD waitable tearing swapchain
+    // 3. Initialize D3D11 pipeline + FLIP_DISCARD waitable swapchain
     D3DPipeline pipe;
     pipe.initialize_device();
-    pipe.create_swap_chain(overlay.hwnd(), overlay.width(), overlay.height(), cfg.allow_tearing);
+    pipe.create_swap_chain(overlay.hwnd(), overlay.width(), overlay.height(), cfg.allow_tearing,
+                           opts.vblank_paced);
+    report.vblank_paced = pipe.vblank_paced();
 
     // 4. Initialize Hexagon NPU runner (if NPU preset) with strict zero CPU fallback proof
     std::unique_ptr<OrtQnnUpscaler> npu_runner;
@@ -627,7 +629,7 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
 
     PdhTelemetry pdh;
     std::vector<double> cap_ms_vec, pack_ms_vec, npu_ms_vec, shdr_ms_vec, tot_ms_vec;
-    std::vector<double> gpu_ms_vec, pack_gpu_vec, pres_gpu_vec;
+    std::vector<double> gpu_ms_vec, pack_gpu_vec, pres_gpu_vec, pres_interval_vec;
     cap_ms_vec.reserve(static_cast<size_t>(opts.measured_frames));
     pack_ms_vec.reserve(static_cast<size_t>(opts.measured_frames));
     npu_ms_vec.reserve(static_cast<size_t>(opts.measured_frames));
@@ -636,12 +638,15 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
     gpu_ms_vec.reserve(static_cast<size_t>(opts.measured_frames));
     pack_gpu_vec.reserve(static_cast<size_t>(opts.measured_frames));
     pres_gpu_vec.reserve(static_cast<size_t>(opts.measured_frames));
+    pres_interval_vec.reserve(static_cast<size_t>(opts.measured_frames));
 
     std::vector<double> npu_util_samples, gpu_proc_samples;
 
     int total_target = opts.warmup_frames + opts.measured_frames;
     int completed = 0;
     auto t_measure_start = Clock::now();
+    auto t_last_present = Clock::now();
+    bool has_last_present = false;
     auto t_last_pdh = Clock::now();
     double latest_npu_pct = 0.0;
     double latest_gpu_pct = 0.0;
@@ -730,7 +735,14 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
         hud.npu_util_pct = latest_npu_pct;
         hud.gpu_proc_pct = latest_gpu_pct;
 
+        auto now_pres = Clock::now();
         if (completed >= opts.warmup_frames) {
+            if (has_last_present) {
+                pres_interval_vec.push_back(
+                    std::chrono::duration<double, std::milli>(now_pres - t_last_present).count());
+            }
+            t_last_present = now_pres;
+            has_last_present = true;
             cap_ms_vec.push_back(cap_ms);
             pack_ms_vec.push_back(timings.pack_copy_ms);
             npu_ms_vec.push_back(timings.npu_ms);
@@ -790,7 +802,7 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
             continue;
         }
 
-        // True 3-Slot Async Overlapped Pipeline Bench (identical code path to live gameplay!)
+        // True 3-Slot Async Overlapped + Isolated Present Pipeline Bench (identical to live gameplay!)
         bool did_work = false;
         std::filesystem::path snap_path =
             (!opts.save_frame_bmp.empty() && completed == total_target - 1) ? opts.save_frame_bmp
@@ -821,9 +833,16 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
         }
 
         if (!did_work) {
-            HANDLE waits[3]{};
+            HANDLE waits[4]{};
             DWORD nw = 0;
+            DWORD pres_idx = static_cast<DWORD>(-1);
             if (HANDLE ev = pipe.npu_done_event()) waits[nw++] = ev;
+            if (pipe.has_ready_present() && !pipe.present_slot_acquired()) {
+                if (HANDLE pev = pipe.present_waitable()) {
+                    pres_idx = nw;
+                    waits[nw++] = pev;
+                }
+            }
             if (using_wgc && pipe.can_accept_pack(vstate.temporal_enabled)) {
                 if (HANDLE wev = capture.frame_event()) waits[nw++] = wev;
             }
@@ -835,7 +854,10 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
                 waits[nw++] = bench_timer;
                 tout = 2;
             }
-            WaitForMultipleObjects(nw, waits, FALSE, tout);
+            DWORD wr = WaitForMultipleObjects(nw, waits, FALSE, tout);
+            if (pres_idx != static_cast<DWORD>(-1) && wr == WAIT_OBJECT_0 + pres_idx) {
+                pipe.mark_present_slot_acquired();
+            }
         }
     }
 
@@ -876,6 +898,7 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
     report.adreno_gpu_ms = compute_percentiles(gpu_ms_vec);
     report.pack_gpu_ms = compute_percentiles(pack_gpu_vec);
     report.present_gpu_ms = compute_percentiles(pres_gpu_vec);
+    report.present_interval_ms = compute_percentiles(pres_interval_vec);
 
     if (!npu_util_samples.empty()) {
         double sum = 0.0, peak = 0.0;
@@ -948,6 +971,9 @@ void print_bench_report(const BenchReport& r) {
         row("Adreno GPU (D3D TS)", r.adreno_gpu_ms);
         row("  - Pack GPU", r.pack_gpu_ms);
         row("  - Present GPU", r.present_gpu_ms);
+    }
+    if (r.present_interval_ms.mean_ms > 0.0) {
+        row(r.vblank_paced ? "Present Cadence(VSync)" : "Present Interval", r.present_interval_ms);
     }
     double gpu_budget_60fps_pct = (r.adreno_gpu_ms.mean_ms / 16.6667) * 100.0;
     std::cout << "----------------------------------------------------------------------\n"

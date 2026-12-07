@@ -23,6 +23,7 @@ struct BenchOptions {
     bool direct_output_map = true;
     bool test_cursor = false;
     bool gpu_stress = false;
+    bool vblank_paced = false;
     std::filesystem::path save_frame_bmp;
     bool verbose = false;
 };
@@ -55,6 +56,8 @@ struct BenchReport {
     bool uma_input = false;
     bool uma_output = false;
     bool async_overlapped = false;
+    bool vblank_paced = false;
+    LatencyPercentiles present_interval_ms;
     int skipped_frames = 0;
     double stress_game_baseline_fps = 0.0;
     double stress_game_during_fps = 0.0;
