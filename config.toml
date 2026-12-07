@@ -1,0 +1,61 @@
+# npu-play (Hexagon NPU Game Upscaler) Configuration
+# Edit values below or override via CLI flags.
+
+[general]
+# Default upscaling preset: npu-sharp | npu-quality | npu-anime | gpu-sgsr | gpu-bicubic
+default_preset = "npu-sharp"
+# QNN HTP performance mode: burst | sustained_high_performance | default
+htp_performance_mode = "burst"
+# Allow tearing (unlocked ultra-low-latency Present) when supported
+allow_tearing = true
+# Allow screen recorders (Adreno Recorder, OBS, Game Bar) to capture the fullscreen upscaled overlay
+# (Safe with per-window WGC CreateForWindow; set false to re-enable WDA_EXCLUDEFROMCAPTURE)
+allow_screen_capture = true
+# Auto-hide the scaled cursor after N seconds of no movement (prevents floating cursor during 3D gameplay; 0 = never)
+cursor_idle_hide_sec = 1.5
+# Show minimal live Telemetry HUD on start
+show_hud = true
+# Model directory (defaults to searching %LOCALAPPDATA%\npu-sr\models and ./models)
+model_dir = ""
+# Persistent QNN context & specialized NHWC graph cache directory (empty = %LOCALAPPDATA%\npu-play\cache)
+cache_dir = ""
+
+[visual]
+# AMD FidelityFX RCAS sharpness (0.00 to 1.00, step 0.05)
+rcas_sharpness = 0.35
+# Anti-Shimmer Temporal Stabilizer (toggle live anytime with Ctrl+Alt+T; off by default to minimize Adreno GPU load)
+temporal_enabled = false
+# Temporal stability strength on static pixels (0.0 to 0.85)
+temporal_strength = 0.70
+# Motion sensitivity threshold (lower = stricter anti-ghosting)
+temporal_motion_threshold = 0.035
+# Split-screen A/B compare initial state and divider position (0.05..0.95)
+split_compare = false
+split_position = 0.50
+# Reference upscaler shown on the LEFT side during Split-Screen A/B Compare: gpu-bicubic | gpu-sgsr
+split_reference = "gpu-bicubic"
+# Triangular ±0.5/255 dithering to remove 8-bit dark banding
+dither_enabled = true
+# Scaling fit mode: aspect | integer | fill
+fit_mode = "aspect"
+
+[models]
+# Presets map to ONNX model filenames (resolved in model_dir / %LOCALAPPDATA%\npu-sr\models)
+# npu_sharp   : 3-layer AIMET QAT INT8 (fastest 1.4-4.1 ms, ideal for 120 Hz / maximum responsiveness)
+# npu_quality : 6-layer AIMET QAT INT8 (2x deeper neural quality, 5x faster than FP16 -> 3.7-6.7 ms = 80-150+ FPS!)
+npu_sharp = "quicksrnet-small-rgb-x2-int8.onnx"
+npu_sharp_balanced = "quicksrnet-medium-rgb-x2-int8.onnx"
+npu_quality = "quicksrnet-medium-rgb-x2-int8.onnx"
+npu_anime = "realesr-animevideov3-x4.onnx"
+
+[hotkeys]
+# Global hotkeys (Ctrl+Alt+<Key>)
+toggle_scale = "Ctrl+Alt+S"
+cycle_preset = "Ctrl+Alt+M"
+toggle_temporal = "Ctrl+Alt+T"
+toggle_compare = "Ctrl+Alt+C"
+rcas_up = "Ctrl+Alt+Up"
+rcas_down = "Ctrl+Alt+Down"
+toggle_hud = "Ctrl+Alt+H"
+split_left = "Ctrl+Alt+Left"
+split_right = "Ctrl+Alt+Right"

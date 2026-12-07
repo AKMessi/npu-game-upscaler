@@ -1,0 +1,16 @@
+build/
+out/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.log
+*.bmp
+*.png
+.cache/
+cache/
+models/*.onnx
+models/*.pth
+models/*.tar
+models/*.encodings
