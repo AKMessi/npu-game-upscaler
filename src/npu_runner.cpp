@@ -240,13 +240,18 @@ void OrtQnnUpscaler::create_verified_session(const std::filesystem::path& derive
         api_->AddSessionConfigEntry(opts, "session.disable_cpu_ep_fallback", "1"),
         "AddSessionConfigEntry(session.disable_cpu_ep_fallback=1)");
 
-    // Keep intra-op threads minimal so host thread wakes don't fight the game on Oryon cores.
+    // Keep intra-op threads minimal and DISABLE ORT thread-pool spinning so Oryon CPU cores
+    // and SoC TDP wattage stay 100% free for the running 3D game!
     rt.check_status(api_->SetIntraOpNumThreads(opts, 1), "SetIntraOpNumThreads");
     rt.check_status(api_->SetInterOpNumThreads(opts, 1), "SetInterOpNumThreads");
+    (void)api_->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning", "0");
+    (void)api_->AddSessionConfigEntry(opts, "session.inter_op.allow_spinning", "0");
+    (void)api_->AddSessionConfigEntry(opts, "session.force_spinning_stop", "1");
 
     // Configure QNN HTP v73 options tuned for lowest real-time gaming latency:
     //   - vtcm_mb=8: full 8 MB Hexagon VTCM SRAM on Snapdragon X Plus
-    //   - rpc_control_latency=10: 10 us FastRPC wakeup ceiling so HTP stays warm between 48-60 FPS frames!
+    //   - rpc_control_latency=10: 10 us FastRPC wakeup ceiling so HTP stays warm between frames
+    //   - qnn_context_priority=high: prioritize real-time game upscaling over background NPU tasks
     const char* fp16_flag = evidence_.quantized ? "0" : "1";
     const char* ep_keys[] = {
         "backend_type",
@@ -255,6 +260,7 @@ void OrtQnnUpscaler::create_verified_session(const std::filesystem::path& derive
         "htp_graph_finalization_optimization_mode",
         "vtcm_mb",
         "rpc_control_latency",
+        "qnn_context_priority",
     };
     const char* ep_vals[] = {
         "htp",
@@ -263,11 +269,12 @@ void OrtQnnUpscaler::create_verified_session(const std::filesystem::path& derive
         "3",
         "8",
         "10",
+        "high",
     };
     const OrtEpDevice* npu_dev = rt.npu_device();
     rt.check_status(
         api_->SessionOptionsAppendExecutionProvider_V2(opts, rt.env(), &npu_dev, 1, ep_keys,
-                                                       ep_vals, 6),
+                                                       ep_vals, 7),
         "SessionOptionsAppendExecutionProvider_V2(QNNExecutionProvider NPU)");
 
     std::filesystem::path session_model_path = derived_onnx;

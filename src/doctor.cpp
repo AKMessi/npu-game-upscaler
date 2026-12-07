@@ -53,7 +53,7 @@ int run_doctor(const AppConfig& cfg, bool verbose) {
                   << (pipe.map_on_default_buffers() ? "SUPPORTED (MapOnDefaultBuffers=1)" : "staging fallback")
                   << "\n"
                   << "  GPU Scheduling : " << pipe.gpu_priority_label() << "\n"
-                  << "  HLSL Shaders   : OK (pack_2d/1d, PSNpuFast, PSNpuTemporal, PSSpatial, PSMain)\n";
+                  << "  HLSL Shaders   : OK (pack_2d/1d, PSNpuSsaaFast, PSNpu1To1Fast, PSNpuTemporal, PSHudQuad, PSCursorQuad)\n";
     } catch (const std::exception& ex) {
         std::cout << "  D3D11/Shaders  : FAIL (" << ex.what() << ")\n";
         ++failures;

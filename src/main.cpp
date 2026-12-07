@@ -462,7 +462,7 @@ public:
         bool did_work = false;
 
         // 1. Present any completed Hexagon NPU frame (+ fuse next WGC pack into same GPU batch!)
-        {
+        if (pipe_.has_completed_npu()) {
             FrameTimingsMs timings{};
             uint64_t cov = 0;
             auto hud = build_hud();

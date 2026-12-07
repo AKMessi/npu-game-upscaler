@@ -24,7 +24,7 @@ cbuffer PresentParams : register(b0) {
     uint ditherEnable;        // 1 = triangular dither +/- 0.5/255
     uint frameIndex;          // monotonic frame counter for IGN dither
     uint exact1To1Npu;        // 1 = hrSize == viewportRect.zw (direct 1:1 texel fetch)
-    uint pad0;
+    float ssaaBlend;          // ratio-adaptive anti-moire SSAA footprint factor (0.10..0.22)
 };
 
 Texture2D<float4> spatialTex : register(t0);  // Used ONLY for GPU SGSR/Bicubic modes
@@ -232,7 +232,7 @@ void fetch_npu_sample_16(float2 px, float2 vpUv, bool needCross,
         float2 fpos = vpUv * hrSize - 0.5f;
         int2 base = int2(floor(fpos));
         min16float2 fr = min16float2(saturate(fpos - float2(base)));
-        min16float2 w = lerp(fr, min16float2(0.5h, 0.5h), 0.16h);
+        min16float2 w = lerp(fr, min16float2(0.5h, 0.5h), min16float(ssaaBlend));
         min16float3 c00, c10, c01, c11;
         load_npu_rgb8_pair_16(base.x, base.y, c00, c10);
         load_npu_rgb8_pair_16(base.x, base.y + 1, c01, c11);
@@ -242,16 +242,77 @@ void fetch_npu_sample_16(float2 px, float2 vpUv, bool needCross,
 }
 
 // ============================================================================
-// SPECIALIZED ENTRY POINT 1: PSNpuFast (Ultra-Low VGPR, 1 RT, Maximum Occupancy!)
-// Used on 99% of gameplay frames when NPU preset active & Temporal OFF & Split OFF!
+// SPECIALIZED ENTRY POINT 1A: PSNpuSsaaFast (ZERO branches, MIN VGPRs, viewport-only!)
+// Used for 720p/800p/900p NPU SSAA gameplay: ZERO letterbox/1:1/HUD/cursor SDF registers!
 // ============================================================================
+float4 PSNpuSsaaFast(VSOut inp) : SV_Target0 {
+    float2 fpos = inp.uv * hrSize - 0.5f;
+    int2 base = int2(floor(fpos));
+    min16float2 fr = min16float2(saturate(fpos - float2(base)));
+    min16float2 w = lerp(fr, min16float2(0.5h, 0.5h), min16float(ssaaBlend));
+    min16float3 c00, c10, c01, c11;
+    load_npu_rgb8_pair_16(base.x, base.y, c00, c10);
+    load_npu_rgb8_pair_16(base.x, base.y + 1, c01, c11);
+    min16float3 e = lerp(lerp(c00, c10, w.x), lerp(c01, c11, w.x), w.y);
+
+    min16float sharp = min16float(rcasSharpness);
+    min16float3 outColor = (sharp > 0.001h) ? apply_amd_rcas_16(e, c00, c10, c01, c11, sharp) : e;
+    if (ditherEnable != 0u) {
+        outColor = apply_triangular_dither_16(outColor, inp.pos.xy, frameIndex);
+    }
+    return float4(outColor, 1.0f);
+}
+
+// ============================================================================
+// SPECIALIZED ENTRY POINT 1B: PSNpu1To1Fast (ZERO SSAA/HUD/cursor SDF registers, viewport-only!)
+// Used for exact 1:1 540p -> 1080p NPU gameplay!
+// ============================================================================
+float4 PSNpu1To1Fast(VSOut inp) : SV_Target0 {
+    int2 p = int2(inp.pos.xy - viewportRect.xy);
+    min16float sharp = min16float(rcasSharpness);
+    min16float3 outColor;
+    if (sharp > 0.001h) {
+        min16float3 d, e, f;
+        load_npu_rgb8_triple_16(p.x, p.y, d, e, f);
+        min16float3 b = load_npu_rgb8_16(int2(p.x, p.y - 1));
+        min16float3 h = load_npu_rgb8_16(int2(p.x, p.y + 1));
+        outColor = apply_amd_rcas_16(e, b, d, f, h, sharp);
+    } else {
+        outColor = load_npu_rgb8_16(p);
+    }
+    if (ditherEnable != 0u) {
+        outColor = apply_triangular_dither_16(outColor, inp.pos.xy, frameIndex);
+    }
+    return float4(outColor, 1.0f);
+}
+
+// ============================================================================
+// TINY HARDWARE-BLENDED OVERLAY QUADS (drawn ONLY over 1040x30 HUD / 20x25 cursor!)
+// Zero HUD/cursor ALU or VGPR cost on the 2,073,600 gameplay pixels!
+// ============================================================================
+float4 PSHudQuad(VSOut inp) : SV_Target0 {
+    return hudTex.SampleLevel(pointClamp, inp.uv, 0.0f);
+}
+
+float4 PSCursorQuad(VSOut inp) : SV_Target0 {
+    float2 p = inp.pos.xy - cursorState.xy;
+    float d1 = sd_triangle(p, float2(0.0f, 0.0f), float2(0.0f, 17.5f), float2(6.5f, 11.3f));
+    float d2 = sd_triangle(p, float2(0.0f, 0.0f), float2(4.2f, 12.2f), float2(12.6f, 12.2f));
+    float d3 = sd_oriented_segment_box(p, float2(5.4f, 11.2f), float2(8.9f, 19.3f), 1.35f);
+    float d = min(min(d1, d2), d3);
+    min16float fillAlpha = min16float(1.0f - smoothstep(-0.35f, 0.45f, d));
+    min16float outerAlpha = min16float(1.0f - smoothstep(0.85f, 1.75f, d));
+    min16float3 arrowCol = lerp(min16float3(0.04h, 0.05h, 0.08h), min16float3(0.98h, 0.99h, 1.0h), fillAlpha);
+    // Premultiplied alpha matches PSHudQuad's ONE / INV_SRC_ALPHA hardware blend state!
+    return float4(arrowCol * outerAlpha, outerAlpha);
+}
+
+// Legacy combined entry kept for shader-compilation checks / fallback
 float4 PSNpuFast(VSOut inp) : SV_Target0 {
     float2 px = inp.pos.xy;
     if (px.x < viewportRect.x || px.y < viewportRect.y ||
         px.x >= viewportRect.x + viewportRect.z || px.y >= viewportRect.y + viewportRect.w) {
-        min16float3 bg = composite_cached_hud_16(min16float3(0.0h, 0.0h, 0.0h), px);
-        bg = composite_scaled_cursor_16(bg, px);
-        return float4(bg, 1.0f);
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
 
     float2 vpUv = (px - viewportRect.xy) / viewportRect.zw;
@@ -265,8 +326,6 @@ float4 PSNpuFast(VSOut inp) : SV_Target0 {
     if (ditherEnable != 0u) {
         outColor = apply_triangular_dither_16(outColor, px, frameIndex);
     }
-    outColor = composite_cached_hud_16(outColor, px);
-    outColor = composite_scaled_cursor_16(outColor, px);
     return float4(outColor, 1.0f);
 }
 
@@ -393,9 +452,7 @@ PSOut PSNpuTemporal(VSOut inp) {
     float2 px = inp.pos.xy;
     if (px.x < viewportRect.x || px.y < viewportRect.y ||
         px.x >= viewportRect.x + viewportRect.z || px.y >= viewportRect.y + viewportRect.w) {
-        min16float3 bg = composite_cached_hud_16(min16float3(0.0h, 0.0h, 0.0h), px);
-        bg = composite_scaled_cursor_16(bg, px);
-        o.finalColor = float4(bg, 1.0f);
+        o.finalColor = float4(0.0f, 0.0f, 0.0f, 1.0f);
         o.historyColor = float4(0.0f, 0.0f, 0.0f, 1.0f);
         return o;
     }
@@ -450,8 +507,6 @@ PSOut PSNpuTemporal(VSOut inp) {
     if (ditherEnable != 0u) {
         outColor = apply_triangular_dither_16(outColor, px, frameIndex);
     }
-    outColor = composite_cached_hud_16(outColor, px);
-    outColor = composite_scaled_cursor_16(outColor, px);
     o.finalColor = float4(outColor, 1.0f);
     return o;
 }
@@ -465,9 +520,7 @@ PSOut PSMain(VSOut inp) {
 
     if (px.x < viewportRect.x || px.y < viewportRect.y ||
         px.x >= viewportRect.x + viewportRect.z || px.y >= viewportRect.y + viewportRect.w) {
-        min16float3 bg = composite_cached_hud_16(min16float3(0.0h, 0.0h, 0.0h), px);
-        bg = composite_scaled_cursor_16(bg, px);
-        o.finalColor = float4(bg, 1.0f);
+        o.finalColor = float4(0.0f, 0.0f, 0.0f, 1.0f);
         o.historyColor = float4(0.0f, 0.0f, 0.0f, 1.0f);
         return o;
     }
@@ -555,8 +608,6 @@ PSOut PSMain(VSOut inp) {
         outColor = apply_triangular_dither_16(outColor, px, frameIndex);
     }
 
-    outColor = composite_cached_hud_16(outColor, px);
-    outColor = composite_scaled_cursor_16(outColor, px);
     o.finalColor = float4(outColor, 1.0f);
     return o;
 }

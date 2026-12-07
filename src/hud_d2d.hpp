@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <chrono>
+#include <cstring>
 #include <string>
 
 namespace npu_play {
@@ -88,7 +89,18 @@ private:
 
     std::chrono::steady_clock::time_point last_redraw_{};
     bool has_drawn_once_ = false;
-    std::string last_state_sig_;
+    struct StateSig {
+        char preset[32]{};
+        int rcas_pct = -1;
+        bool temporal = false;
+        bool ssaa = false;
+        bool operator==(const StateSig& o) const noexcept {
+            return rcas_pct == o.rcas_pct && temporal == o.temporal && ssaa == o.ssaa &&
+                   std::strncmp(preset, o.preset, sizeof(preset)) == 0;
+        }
+        bool operator!=(const StateSig& o) const noexcept { return !(*this == o); }
+    };
+    StateSig last_state_sig_{};
     bool initialized_ = false;
 };
 

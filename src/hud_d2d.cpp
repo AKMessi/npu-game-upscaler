@@ -124,7 +124,7 @@ void HudOverlay::shutdown() noexcept {
     d2d_device_.Reset();
     d2d_factory_.Reset();
     has_drawn_once_ = false;
-    last_state_sig_.clear();
+    last_state_sig_ = {};
     initialized_ = false;
 }
 
@@ -141,8 +141,12 @@ ID3D11ShaderResourceView* HudOverlay::update_cached_bar(const HudMetrics& m,
     double dt_ms = has_drawn_once_
                        ? std::chrono::duration<double, std::milli>(now - last_redraw_).count()
                        : 1e9;
-    std::string state_sig = m.preset_label + "|" + std::to_string(static_cast<int>(m.rcas_sharpness * 100.0f)) +
-                            "|" + (m.temporal_enabled ? "1" : "0") + "|" + (m.ssaa_active ? "1" : "0");
+    // Zero-allocation POD state check (eliminates per-frame heap string construction!).
+    StateSig state_sig{};
+    std::snprintf(state_sig.preset, sizeof(state_sig.preset), "%s", m.preset_label.c_str());
+    state_sig.rcas_pct = static_cast<int>(m.rcas_sharpness * 100.0f + 0.5f);
+    state_sig.temporal = m.temporal_enabled;
+    state_sig.ssaa = m.ssaa_active;
 
     // Only invoke Direct2D every 500ms (2 Hz) or immediately when user toggles preset/RCAS/temporal!
     // (Cuts Direct2D GPU flush spikes in half during heavy 3D gameplay!)
@@ -174,7 +178,7 @@ ID3D11ShaderResourceView* HudOverlay::update_cached_bar(const HudMetrics& m,
         d2d_ctx_->SetTarget(nullptr);
 
         last_redraw_ = now;
-        last_state_sig_ = std::move(state_sig);
+        last_state_sig_ = state_sig;
         has_drawn_once_ = true;
     }
 

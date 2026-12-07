@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -132,6 +133,10 @@ public:
 
     // Win32 auto-reset event signaled the microsecond the NPU Worker Thread finishes a frame.
     HANDLE npu_done_event() const noexcept { return npu_done_event_; }
+    // Lock-free check: true when the Dedicated NPU Worker Thread has a completed frame ready to present.
+    bool has_completed_npu() const noexcept {
+        return npu_job_done_fast_.load(std::memory_order_acquire);
+    }
 
     // True if a slot is currently waiting on Adreno GPU Pack CS (main loop should arm 0.4ms poll timer).
     bool has_packing_slot() const noexcept;
@@ -237,6 +242,7 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1_;
     Microsoft::WRL::ComPtr<IDXGIFactory6> factory_;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> backbuffer_rtv_;
@@ -251,14 +257,19 @@ private:
     std::string gpu_priority_label_ = "NORMAL";
     std::filesystem::path shader_dir_cached_;
 
-    // Compiled specialized shaders & constant buffers
+    // Compiled specialized shaders, blend states & constant buffers
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_pack_2d_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_pack_1d_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_fullscreen_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_spatial_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_ssaa_fast_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_1to1_fast_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_fast_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_temporal_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_present_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_hud_quad_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_cursor_quad_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend_premul_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_pack_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_present_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> samp_linear_;
@@ -318,6 +329,7 @@ private:
     bool npu_has_job_ = false;
     bool npu_worker_busy_ = false;
     bool npu_job_done_ = false;
+    std::atomic<bool> npu_job_done_fast_{false};
     int npu_job_slot_ = -1;
     INpuUpscaler* npu_job_runner_ = nullptr;
     const uint8_t* npu_job_in_ = nullptr;
