@@ -1,0 +1,59 @@
+name: Build ARM64
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win-arm64:
+    name: Windows 11 ARM64 (MSVC C++20)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (ARM64)
+        shell: pwsh
+        run: cmake -B build -G "Visual Studio 17 2022" -A ARM64
+
+      - name: Build Release
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Unit Tests
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Portable ARM64 Artifact & SHA256SUMS
+        shell: pwsh
+        run: |
+          $stage = "dist/npu-play-win-arm64"
+          New-Item -ItemType Directory -Force -Path $stage, "$stage/shaders" | Out-Null
+          Copy-Item "build/Release/npu-play.exe" "$stage/"
+          Copy-Item "build/Release/config.toml" "$stage/"
+          Copy-Item "shaders/*" "$stage/shaders/"
+          Copy-Item "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/npu-play-ci-win-arm64.zip" -Force
+
+          $zipHash = (Get-FileHash "dist/npu-play-ci-win-arm64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash "build/Release/npu-play.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  npu-play-ci-win-arm64.zip"
+            "$exeHash  npu-play.exe"
+          ) | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload ARM64 Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-play-win-arm64
+          path: |
+            dist/npu-play-ci-win-arm64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30

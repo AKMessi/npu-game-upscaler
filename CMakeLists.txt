@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
+    # Link CRT statically in Release so prebuilt ARM64 binaries run cleanly without VC++ Redist
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options(/W4 /EHsc /permissive- /utf-8 /Zc:__cplusplus)
     add_compile_options("$<$<CONFIG:Release>:/O2;/Oi;/Gy>")
     add_link_options("$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>")

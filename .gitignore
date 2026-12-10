@@ -1,5 +1,6 @@
 build/
 out/
+dist/
 *.user
 *.suo
 *.pdb
@@ -8,6 +9,7 @@ out/
 *.log
 *.bmp
 *.png
+!docs/*.png
 .cache/
 cache/
 models/*.onnx
