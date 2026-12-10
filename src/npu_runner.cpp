@@ -6,7 +6,10 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -120,6 +123,44 @@ std::map<std::string, int> parse_ort_profile_providers(const std::filesystem::pa
     return counts;
 }
 
+// Process-wide remembered QNN HTP config tier so Snapdragon chips/drivers that reject
+// explicit device overrides (e.g. vtcm_mb=8 or rpc_control_latency=10 -> QNN_DEVICE_ERROR_INVALID_CONFIG)
+// step down once automatically and never retry rejected configs on subsequent preset/res switches.
+std::atomic<int> g_preferred_qnn_tier{0};
+
+constexpr int kNumQnnTiers = 5;
+
+const char* qnn_tier_cache_tag(int tier) noexcept {
+    switch (tier) {
+        case 0: return "|opt=3|vtcm=8";  // Preserves existing v1.0.0 warm QNN context caches!
+        case 1: return "|tier=standard|opt=3";
+        case 2: return "|tier=compat";
+        case 3: return "|tier=minimal";
+        default: return "|tier=winml-default";
+    }
+}
+
+std::string qnn_tier_label(int tier, const std::string& perf_mode) {
+    switch (tier) {
+        case 0: return "tuned (vtcm=8, rpc=10, high, opt=3, " + perf_mode + ")";
+        case 1: return "standard (auto-vtcm/rpc, high, opt=3, " + perf_mode + ")";
+        case 2: return "compat (auto-vtcm/rpc, " + perf_mode + ")";
+        case 3: return "minimal (backend_type=htp)";
+        default: return "winml-default (OrtEpDevice NPU defaults)";
+    }
+}
+
+int read_forced_qnn_tier_env() noexcept {
+    const char* v = std::getenv("NPU_PLAY_QNN_TIER");
+    if (!v || !*v) return -1;
+    try {
+        int t = std::stoi(v);
+        if (t >= 0 && t < kNumQnnTiers) return t;
+    } catch (...) {
+    }
+    return -1;
+}
+
 }  // namespace
 
 OrtQnnUpscaler::OrtQnnUpscaler(const Options& opts)
@@ -155,32 +196,75 @@ OrtQnnUpscaler::OrtQnnUpscaler(const Options& opts)
     expected_in_bytes_ = static_cast<size_t>(spec.input_width) * spec.input_height * 3;
     expected_out_bytes_ = static_cast<size_t>(spec.output_width) * spec.output_height * 3;
 
-    // 2. Compute persistent QNN context cache key (model SHA-256 + WxH + QNN/ORT ver + driver + opt).
+    // 2. Try progressive QNN HTP config tiers (strictly 100% Hexagon NPU, ZERO CPU fallback!).
+    //    If a Snapdragon SoC or older Qualcomm NPU MCDM driver rejects vtcm_mb=8 / rpc_control_latency=10
+    //    during QnnDevice_create (QNN_DEVICE_ERROR_INVALID_CONFIG), cleanly steps down through
+    //    standard -> compat -> minimal -> winml-default without crashing!
     auto hw = query_hardware_info();
-    std::ostringstream key_ss;
-    key_ss << "npuplay-qnn-ctx-v2|" << spec.source_sha256 << "|" << spec.derived_key << "|"
-           << spec.input_width << "x" << spec.input_height << "|q=" << (spec.quantized ? 1 : 0)
-           << "|ort=" << rt.ort_version() << "|qnn=" << rt.discovery().qnn_package_version
-           << "|drv=" << hw.npu_driver << "|perf=" << perf_mode_ << "|opt=3|vtcm=8";
-    std::string ctx_key = sha256_string(key_ss.str());
+    int forced_tier = read_forced_qnn_tier_env();
+    int start_tier =
+        (forced_tier >= 0)
+            ? forced_tier
+            : std::clamp(g_preferred_qnn_tier.load(std::memory_order_acquire), 0, kNumQnnTiers - 1);
+    int end_tier = (forced_tier >= 0) ? (forced_tier + 1) : kNumQnnTiers;
+    std::string last_error;
+    bool created = false;
 
-    // 3. Load from context cache (with strict proof) or compile & cache atomically.
-    try {
-        create_verified_session(spec.onnx_path, ctx_key, opts.cache_dir, /*allow_cache=*/true);
-    } catch (const std::exception&) {
-        if (!evidence_.context_cache_hit) {
+    for (int tier = start_tier; tier < end_tier; ++tier) {
+        std::ostringstream key_ss;
+        key_ss << "npuplay-qnn-ctx-v2|" << spec.source_sha256 << "|" << spec.derived_key << "|"
+               << spec.input_width << "x" << spec.input_height << "|q=" << (spec.quantized ? 1 : 0)
+               << "|ort=" << rt.ort_version() << "|qnn=" << rt.discovery().qnn_package_version
+               << "|drv=" << hw.npu_driver << "|perf=" << perf_mode_ << qnn_tier_cache_tag(tier);
+        std::string ctx_key = sha256_string(key_ss.str());
+        evidence_.qnn_profile_tier = qnn_tier_label(tier, perf_mode_);
+
+        try {
+            try {
+                create_verified_session(spec.onnx_path, ctx_key, opts.cache_dir, /*allow_cache=*/true,
+                                        tier);
+            } catch (const std::exception&) {
+                if (!evidence_.context_cache_hit) {
+                    release_ort_resources();
+                    throw;
+                }
+                // Cached context failed strict verification -> invalidate and recompile once.
+                release_ort_resources();
+                std::error_code ec;
+                std::filesystem::remove(opts.cache_dir / "qnn" / (ctx_key + ".onnx"), ec);
+                std::filesystem::remove(opts.cache_dir / "qnn" / (ctx_key + ".sha256"), ec);
+                create_verified_session(spec.onnx_path, ctx_key, opts.cache_dir,
+                                        /*allow_cache=*/false, tier);
+            }
+            if (forced_tier < 0 && tier != start_tier) {
+                g_preferred_qnn_tier.store(tier, std::memory_order_release);
+                std::fprintf(stderr,
+                             "[npu-play] QNN HTP auto-selected compatible profile: %s\n",
+                             evidence_.qnn_profile_tier.c_str());
+            }
+            created = true;
+            break;
+        } catch (const std::exception& ex) {
             release_ort_resources();
-            throw;
+            last_error = ex.what();
+            if (tier + 1 < end_tier) {
+                std::fprintf(stderr,
+                             "[npu-play] QNN HTP profile '%s' rejected by driver (%s); "
+                             "retrying safer HTP config...\n",
+                             evidence_.qnn_profile_tier.c_str(), ex.what());
+            }
         }
-        // Cached context failed strict verification -> invalidate and recompile once from source.
-        release_ort_resources();
-        std::error_code ec;
-        std::filesystem::remove(opts.cache_dir / "qnn" / (ctx_key + ".onnx"), ec);
-        std::filesystem::remove(opts.cache_dir / "qnn" / (ctx_key + ".sha256"), ec);
-        create_verified_session(spec.onnx_path, ctx_key, opts.cache_dir, /*allow_cache=*/false);
     }
 
-    // 4. Pre-allocate 2-slot IoBinding ring + CPU MemoryInfo + RunOptions once (zero per-frame allocs!).
+    if (!created) {
+        throw std::runtime_error(
+            last_error +
+            " (All QNN HTP config profiles failed. Please update your Qualcomm Hexagon NPU "
+            "driver via Windows Update / OEM support and ensure Windows App Runtime 2.x + "
+            "Windows ML QNN EP are up to date.)");
+    }
+
+    // 4. Pre-allocate 3-slot IoBinding ring + CPU MemoryInfo + RunOptions once (zero per-frame allocs!).
     rt.check_status(
         api_->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpu_mem_info_),
         "CreateCpuMemoryInfo");
@@ -196,7 +280,8 @@ OrtQnnUpscaler::OrtQnnUpscaler(const Options& opts)
 void OrtQnnUpscaler::create_verified_session(const std::filesystem::path& derived_onnx,
                                              const std::string& context_key,
                                              const std::filesystem::path& cache_dir,
-                                             bool allow_cache) {
+                                             bool allow_cache,
+                                             int qnn_tier) {
     auto& rt = WinMlQnnRuntime::instance();
     auto qnn_cache_dir = cache_dir / "qnn";
     std::error_code ec;
@@ -248,33 +333,41 @@ void OrtQnnUpscaler::create_verified_session(const std::filesystem::path& derive
     (void)api_->AddSessionConfigEntry(opts, "session.inter_op.allow_spinning", "0");
     (void)api_->AddSessionConfigEntry(opts, "session.force_spinning_stop", "1");
 
-    // Configure QNN HTP v73 options tuned for lowest real-time gaming latency:
-    //   - vtcm_mb=8: full 8 MB Hexagon VTCM SRAM on Snapdragon X Plus
-    //   - rpc_control_latency=10: 10 us FastRPC wakeup ceiling so HTP stays warm between frames
-    //   - qnn_context_priority=high: prioritize real-time game upscaling over background NPU tasks
+    // Configure QNN HTP options by progressive compatibility tier:
+    //   Tier 0 (tuned)        : vtcm_mb=8, rpc_control_latency=10, qnn_context_priority=high, opt=3, burst
+    //   Tier 1 (standard)     : drops vtcm_mb & rpc_control_latency (fixes QNN_DEVICE_ERROR_INVALID_CONFIG
+    //                           on Snapdragon chips/drivers with different VTCM or MCDM FastRPC rules!)
+    //   Tier 2 (compat)       : backend_type=htp, enable_htp_fp16_precision, htp_performance_mode
+    //   Tier 3 (minimal)      : backend_type=htp, enable_htp_fp16_precision
+    //   Tier 4 (winml-default): zero provider overrides (pure OrtEpDevice NPU defaults)
     const char* fp16_flag = evidence_.quantized ? "0" : "1";
-    const char* ep_keys[] = {
-        "backend_type",
-        "enable_htp_fp16_precision",
-        "htp_performance_mode",
-        "htp_graph_finalization_optimization_mode",
-        "vtcm_mb",
-        "rpc_control_latency",
-        "qnn_context_priority",
+    std::vector<const char*> ep_keys;
+    std::vector<const char*> ep_vals;
+    auto add_opt = [&](const char* k, const char* v) {
+        ep_keys.push_back(k);
+        ep_vals.push_back(v);
     };
-    const char* ep_vals[] = {
-        "htp",
-        fp16_flag,
-        perf_mode_.c_str(),
-        "3",
-        "8",
-        "10",
-        "high",
-    };
+    if (qnn_tier <= 3) {
+        add_opt("backend_type", "htp");
+        add_opt("enable_htp_fp16_precision", fp16_flag);
+    }
+    if (qnn_tier <= 2) {
+        add_opt("htp_performance_mode", perf_mode_.c_str());
+    }
+    if (qnn_tier <= 1) {
+        add_opt("htp_graph_finalization_optimization_mode", "3");
+        add_opt("qnn_context_priority", "high");
+    }
+    if (qnn_tier == 0) {
+        add_opt("vtcm_mb", "8");
+        add_opt("rpc_control_latency", "10");
+    }
+
     const OrtEpDevice* npu_dev = rt.npu_device();
     rt.check_status(
-        api_->SessionOptionsAppendExecutionProvider_V2(opts, rt.env(), &npu_dev, 1, ep_keys,
-                                                       ep_vals, 7),
+        api_->SessionOptionsAppendExecutionProvider_V2(
+            opts, rt.env(), &npu_dev, 1, ep_keys.empty() ? nullptr : ep_keys.data(),
+            ep_vals.empty() ? nullptr : ep_vals.data(), ep_keys.size()),
         "SessionOptionsAppendExecutionProvider_V2(QNNExecutionProvider NPU)");
 
     std::filesystem::path session_model_path = derived_onnx;

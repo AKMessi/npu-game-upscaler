@@ -129,6 +129,7 @@ int run_doctor(const AppConfig& cfg, bool verbose) {
             OrtQnnUpscaler runner(opts);
             const auto& ev = runner.evidence();
             std::cout << "  Status         : PASS (100% Hexagon NPU, CPU fallback DISABLED)\n"
+                      << "  QNN Profile    : " << ev.qnn_profile_tier << "\n"
                       << "  Context Cache  : " << (ev.context_cache_hit ? "HIT" : "MISS (compiled & cached)")
                       << "\n"
                       << "  Startup Time   : " << std::fixed << std::setprecision(1)

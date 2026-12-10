@@ -29,7 +29,7 @@ A native Windows 11 ARM64 C++20, ultra-low-latency, zero-DLL-injection real-time
 
 ## Quick Start (Prebuilt ARM64 Release — No Compiler Required)
 
-1. Download **`npu-play-v1.0.0-win-arm64.zip`** (and verify with `SHA256SUMS.txt`) from [**GitHub Releases**](https://github.com/AKMessi/npu-game-upscaler/releases).
+1. Download the latest **`npu-play-v*-win-arm64.zip`** (and verify with `SHA256SUMS.txt`) from [**GitHub Releases**](https://github.com/AKMessi/npu-game-upscaler/releases).
    - Standalone static-CRT ARM64 binary (no Visual Studio or VC++ Redistributable required).
    - Bundles the 3 BSD-3-Clause ONNX models (`QuickSRNet-Small INT8`, `QuickSRNet-Medium INT8`, `Real-ESRGAN AnimeVideo v3 x4`) in `models/` — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 2. Extract the zip anywhere and verify your Hexagon NPU & Windows ML QNN runtime:

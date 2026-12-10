@@ -26,6 +26,7 @@ struct NpuSessionEvidence {
     std::string ort_version;
     std::string qnn_package_version;
     std::string htp_performance_mode;
+    std::string qnn_profile_tier;
     bool quantized = false;
     bool context_cache_hit = false;
     bool cpu_fallback_disabled = true;
@@ -89,7 +90,8 @@ private:
     void create_verified_session(const std::filesystem::path& derived_onnx,
                                  const std::string& context_key,
                                  const std::filesystem::path& cache_dir,
-                                 bool allow_cache);
+                                 bool allow_cache,
+                                 int qnn_tier);
     void release_ort_resources() noexcept;
 
     const OrtApi* api_ = nullptr;

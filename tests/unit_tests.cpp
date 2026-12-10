@@ -173,6 +173,7 @@ void test_native_onnx_specialization_and_npu_proof() {
 
     EXPECT(runner.input_width() == 960 && runner.input_height() == 540);
     EXPECT(runner.output_width() == 1920 && runner.output_height() == 1080);
+    EXPECT(!runner.evidence().qnn_profile_tier.empty());
     auto it = runner.evidence().executed_kernels.find("QNNExecutionProvider");
     EXPECT(it != runner.evidence().executed_kernels.end() && it->second > 0);
     EXPECT(runner.evidence().executed_kernels.size() == 1);
