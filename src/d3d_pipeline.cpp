@@ -64,8 +64,12 @@ struct alignas(16) PresentCB {
     uint32_t frameIndex;
     uint32_t exact1To1Npu;
     float ssaaBlend;
+    uint32_t hdrCapture;
+    uint32_t hdrOutputMode;
+    float sdrWhiteNits;
+    float ditherScale;
+    uint32_t pad0;
     uint32_t pad1;
-    uint32_t pad2;
 };
 
 Microsoft::WRL::ComPtr<ID3DBlob> compile_hlsl(const std::filesystem::path& file,
@@ -452,10 +456,14 @@ void D3DPipeline::reinitialize_device(const std::filesystem::path& shader_dir) {
 
     cs_pack_2d_.Reset();
     cs_pack_1d_.Reset();
+    cs_pack_2d_hdr_pq_.Reset();
+    cs_pack_1d_hdr_pq_.Reset();
     vs_fullscreen_.Reset();
     ps_spatial_.Reset();
     ps_npu_ssaa_fast_.Reset();
     ps_npu_1to1_fast_.Reset();
+    ps_npu_ssaa_fast_scrgb_.Reset();
+    ps_npu_1to1_fast_scrgb_.Reset();
     ps_npu_fast_.Reset();
     ps_npu_temporal_.Reset();
     ps_present_.Reset();
@@ -476,6 +484,8 @@ void D3DPipeline::reinitialize_device(const std::filesystem::path& shader_dir) {
     npu_in_w_ = npu_in_h_ = 0;
     npu_out_w_ = npu_out_h_ = 0;
     spatial_w_ = spatial_h_ = 0;
+    lr_tex_format_ = DXGI_FORMAT_UNKNOWN;
+    spatial_tex_format_ = DXGI_FORMAT_UNKNOWN;
     uma_input_active_ = false;
     uma_output_active_ = false;
     temporal_history_valid_ = false;
@@ -494,6 +504,18 @@ void D3DPipeline::compile_shaders(const std::filesystem::path& shader_dir) {
     throw_if_failed(device_->CreateComputeShader(b_pack1d->GetBufferPointer(),
                                                  b_pack1d->GetBufferSize(), nullptr, &cs_pack_1d_),
                     "CreateComputeShader(pack_rgb8:main)");
+
+    auto b_pack2d_hdr = compile_hlsl(shader_dir / "pack_rgb8.hlsl", "main_2d_hdr_pq", "cs_5_0");
+    throw_if_failed(device_->CreateComputeShader(b_pack2d_hdr->GetBufferPointer(),
+                                                 b_pack2d_hdr->GetBufferSize(), nullptr,
+                                                 &cs_pack_2d_hdr_pq_),
+                    "CreateComputeShader(pack_rgb8:main_2d_hdr_pq)");
+
+    auto b_pack1d_hdr = compile_hlsl(shader_dir / "pack_rgb8.hlsl", "main_1d_hdr_pq", "cs_5_0");
+    throw_if_failed(device_->CreateComputeShader(b_pack1d_hdr->GetBufferPointer(),
+                                                 b_pack1d_hdr->GetBufferSize(), nullptr,
+                                                 &cs_pack_1d_hdr_pq_),
+                    "CreateComputeShader(pack_rgb8:main_1d_hdr_pq)");
 
     auto b_vs = compile_hlsl(shader_dir / "upscaler_present.hlsl", "VSMain", "vs_5_0");
     throw_if_failed(device_->CreateVertexShader(b_vs->GetBufferPointer(), b_vs->GetBufferSize(),
@@ -516,6 +538,20 @@ void D3DPipeline::compile_shaders(const std::filesystem::path& shader_dir) {
                                                b_ps_1to1->GetBufferSize(), nullptr,
                                                &ps_npu_1to1_fast_),
                     "CreatePixelShader(PSNpu1To1Fast)");
+
+    auto b_ps_ssaa_scrgb =
+        compile_hlsl(shader_dir / "upscaler_present.hlsl", "PSNpuSsaaFastScrgb", "ps_5_0");
+    throw_if_failed(device_->CreatePixelShader(b_ps_ssaa_scrgb->GetBufferPointer(),
+                                               b_ps_ssaa_scrgb->GetBufferSize(), nullptr,
+                                               &ps_npu_ssaa_fast_scrgb_),
+                    "CreatePixelShader(PSNpuSsaaFastScrgb)");
+
+    auto b_ps_1to1_scrgb =
+        compile_hlsl(shader_dir / "upscaler_present.hlsl", "PSNpu1To1FastScrgb", "ps_5_0");
+    throw_if_failed(device_->CreatePixelShader(b_ps_1to1_scrgb->GetBufferPointer(),
+                                               b_ps_1to1_scrgb->GetBufferSize(), nullptr,
+                                               &ps_npu_1to1_fast_scrgb_),
+                    "CreatePixelShader(PSNpu1To1FastScrgb)");
 
     auto b_ps_fast = compile_hlsl(shader_dir / "upscaler_present.hlsl", "PSNpuFast", "ps_5_0");
     throw_if_failed(device_->CreatePixelShader(b_ps_fast->GetBufferPointer(),
@@ -578,7 +614,9 @@ void D3DPipeline::create_swap_chain(HWND overlay_hwnd,
                                     UINT disp_w,
                                     UINT disp_h,
                                     bool allow_tearing,
-                                    bool vblank_paced) {
+                                    bool vblank_paced,
+                                    HdrOutputMode hdr_mode,
+                                    const DisplayHdrInfo* disp_hdr) {
     release_swap_chain();
     if (!device_) initialize_device();
 
@@ -587,28 +625,69 @@ void D3DPipeline::create_swap_chain(HWND overlay_hwnd,
     vblank_paced_ = vblank_paced;
     allow_tearing_ = (!vblank_paced_) && allow_tearing && tearing_supported_;
     present_slot_acquired_ = false;
+    active_hdr_mode_ = hdr_mode;
+    hdr_colorspace_set_ = false;
+    sdr_white_nits_ = (disp_hdr && disp_hdr->sdr_white_nits >= 80.0f) ? disp_hdr->sdr_white_nits : 240.0f;
 
-    DXGI_SWAP_CHAIN_DESC1 scd{};
-    scd.Width = disp_w;
-    scd.Height = disp_h;
-    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    scd.SampleDesc.Count = 1;
-    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    // BufferCount=3 with MaxFrameLatency=2 + VBlank-paced Present(1,0) gives a clean 1-VBlank
-    // FIFO jitter absorber on DWM-composited overlays (zero mailbox frame drops!).
-    scd.BufferCount = 3;
-    scd.Scaling = DXGI_SCALING_STRETCH;
-    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-                (allow_tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+    auto make_sc_desc = [&](HdrOutputMode m) {
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = disp_w;
+        scd.Height = disp_h;
+        scd.Format = hdr_swapchain_format(m);
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        // BufferCount=3 with MaxFrameLatency=2 + VBlank-paced Present(1,0) gives a clean 1-VBlank
+        // FIFO jitter absorber on DWM-composited overlays (zero mailbox frame drops!).
+        scd.BufferCount = 3;
+        scd.Scaling = DXGI_SCALING_STRETCH;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                    (allow_tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+        return scd;
+    };
 
     Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
-    throw_if_failed(factory_->CreateSwapChainForHwnd(device_.Get(), overlay_hwnd, &scd, nullptr,
-                                                     nullptr, &sc1),
-                    "CreateSwapChainForHwnd");
+    DXGI_SWAP_CHAIN_DESC1 scd = make_sc_desc(active_hdr_mode_);
+    HRESULT hr = factory_->CreateSwapChainForHwnd(device_.Get(), overlay_hwnd, &scd, nullptr,
+                                                  nullptr, &sc1);
+    if (FAILED(hr) && active_hdr_mode_ != HdrOutputMode::Sdr) {
+        // Safe fallback to SDR if display driver rejects HDR10/FP16 swapchain creation.
+        active_hdr_mode_ = HdrOutputMode::Sdr;
+        scd = make_sc_desc(active_hdr_mode_);
+        hr = factory_->CreateSwapChainForHwnd(device_.Get(), overlay_hwnd, &scd, nullptr, nullptr,
+                                              &sc1);
+    }
+    throw_if_failed(hr, "CreateSwapChainForHwnd");
     factory_->MakeWindowAssociation(overlay_hwnd, DXGI_MWA_NO_ALT_ENTER);
     throw_if_failed(sc1.As(&swap_chain_), "QueryInterface(IDXGISwapChain3)");
+
+    if (active_hdr_mode_ != HdrOutputMode::Sdr) {
+        DXGI_COLOR_SPACE_TYPE target_cs = hdr_swapchain_colorspace(active_hdr_mode_);
+        UINT cs_support = 0;
+        if (SUCCEEDED(swap_chain_->CheckColorSpaceSupport(target_cs, &cs_support)) &&
+            (cs_support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0 &&
+            SUCCEEDED(swap_chain_->SetColorSpace1(target_cs))) {
+            hdr_colorspace_set_ = true;
+            if (active_hdr_mode_ == HdrOutputMode::Hdr10 && disp_hdr) {
+                Microsoft::WRL::ComPtr<IDXGISwapChain4> sc4;
+                if (SUCCEEDED(swap_chain_.As(&sc4)) && sc4) {
+                    auto meta = build_hdr10_metadata(*disp_hdr);
+                    sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+                }
+            }
+        } else {
+            // Driver rejected the HDR color space -> recreate clean SDR swapchain so output is never washed out!
+            swap_chain_.Reset();
+            sc1.Reset();
+            active_hdr_mode_ = HdrOutputMode::Sdr;
+            scd = make_sc_desc(active_hdr_mode_);
+            throw_if_failed(factory_->CreateSwapChainForHwnd(device_.Get(), overlay_hwnd, &scd,
+                                                             nullptr, nullptr, &sc1),
+                            "CreateSwapChainForHwnd(SDR fallback)");
+            throw_if_failed(sc1.As(&swap_chain_), "QueryInterface(IDXGISwapChain3)");
+        }
+    }
 
     throw_if_failed(swap_chain_->SetMaximumFrameLatency(2), "SetMaximumFrameLatency(2)");
     latency_waitable_ = swap_chain_->GetFrameLatencyWaitableObject();
@@ -623,7 +702,9 @@ void D3DPipeline::create_swap_chain(HWND overlay_hwnd,
     hd.Height = disp_h;
     hd.MipLevels = 1;
     hd.ArraySize = 1;
-    hd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // Perceptual temporal history: 10-bit PQ Rec.2020 in HDR modes eliminates 8-bit shadow banding!
+    hd.Format = (active_hdr_mode_ != HdrOutputMode::Sdr) ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                                         : DXGI_FORMAT_R8G8B8A8_UNORM;
     hd.SampleDesc.Count = 1;
     hd.Usage = D3D11_USAGE_DEFAULT;
     hd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -673,25 +754,32 @@ void D3DPipeline::ensure_frame_resources(UINT client_w,
     UINT vp_w = (std::max<UINT>)(1, static_cast<UINT>(std::round(viewport_rect_.width)));
     UINT vp_h = (std::max<UINT>)(1, static_cast<UINT>(std::round(viewport_rect_.height)));
 
+    DXGI_FORMAT want_lr_fmt = hdr_capture_active_ ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                                  : DXGI_FORMAT_B8G8R8A8_UNORM;
+    DXGI_FORMAT want_spatial_fmt = (active_hdr_mode_ != HdrOutputMode::Sdr)
+                                       ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                       : DXGI_FORMAT_R8G8B8A8_UNORM;
+
     bool resizing_any =
-        (client_w != client_w_ || client_h != client_h_) ||
+        (client_w != client_w_ || client_h != client_h_ || want_lr_fmt != lr_tex_format_) ||
         (npu_in_w > 0 && npu_in_h > 0 && (npu_in_w != npu_in_w_ || npu_in_h != npu_in_h_)) ||
         (npu_out_w > 0 && npu_out_h > 0 && (npu_out_w != npu_out_w_ || npu_out_h != npu_out_h_)) ||
-        (vp_w != spatial_w_ || vp_h != spatial_h_);
+        (vp_w != spatial_w_ || vp_h != spatial_h_ || want_spatial_fmt != spatial_tex_format_);
     if (resizing_any) {
         drain_async_pipeline();
     }
 
     // 1. 3-slot cropped client LR textures (for Temporal / Split / GPU-only modes)
-    if (client_w != client_w_ || client_h != client_h_) {
+    if (client_w != client_w_ || client_h != client_h_ || want_lr_fmt != lr_tex_format_) {
         client_w_ = client_w;
         client_h_ = client_h;
+        lr_tex_format_ = want_lr_fmt;
         D3D11_TEXTURE2D_DESC ld{};
         ld.Width = client_w;
         ld.Height = client_h;
         ld.MipLevels = 1;
         ld.ArraySize = 1;
-        ld.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        ld.Format = want_lr_fmt;
         ld.SampleDesc.Count = 1;
         ld.Usage = D3D11_USAGE_DEFAULT;
         ld.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -846,15 +934,16 @@ void D3DPipeline::ensure_frame_resources(UINT client_w,
     }
 
     // 4. Viewport-sized spatial reconstruction target (for GPU SGSR v1 / Bicubic)
-    if (vp_w != spatial_w_ || vp_h != spatial_h_) {
+    if (vp_w != spatial_w_ || vp_h != spatial_h_ || want_spatial_fmt != spatial_tex_format_) {
         spatial_w_ = vp_w;
         spatial_h_ = vp_h;
+        spatial_tex_format_ = want_spatial_fmt;
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width = vp_w;
         sd.Height = vp_h;
         sd.MipLevels = 1;
         sd.ArraySize = 1;
-        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.Format = want_spatial_fmt;
         sd.SampleDesc.Count = 1;
         sd.Usage = D3D11_USAGE_DEFAULT;
         sd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -1037,7 +1126,13 @@ void D3DPipeline::dispatch_pack_into_slot(int slot,
     ID3D11Buffer* pack_cbs[] = {cb_pack_.Get()};
     ID3D11SamplerState* samps[] = {samp_linear_.Get()};
     bool use_2d = ((npu_in_w_ & 3u) == 0u);
-    context_->CSSetShader(use_2d ? cs_pack_2d_.Get() : cs_pack_1d_.Get(), nullptr, 0);
+    ID3D11ComputeShader* pack_cs = nullptr;
+    if (hdr_capture_active_) {
+        pack_cs = use_2d ? cs_pack_2d_hdr_pq_.Get() : cs_pack_1d_hdr_pq_.Get();
+    } else {
+        pack_cs = use_2d ? cs_pack_2d_.Get() : cs_pack_1d_.Get();
+    }
+    context_->CSSetShader(pack_cs, nullptr, 0);
     context_->CSSetConstantBuffers(0, 1, pack_cbs);
     context_->CSSetShaderResources(0, 1, pack_srvs);
     context_->CSSetSamplers(0, 1, samps);
@@ -1285,54 +1380,12 @@ bool D3DPipeline::pump_packed_to_npu(INpuUpscaler* npu_runner, const VisualState
     return true;
 }
 
-void D3DPipeline::capture_backbuffer_bmp(const std::filesystem::path& capture_bmp_path) {
-    if (capture_bmp_path.empty()) return;
+void D3DPipeline::capture_backbuffer_image(const std::filesystem::path& capture_path) {
+    if (capture_path.empty() || !swap_chain_) return;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> bb;
     if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&bb)))) return;
-    D3D11_TEXTURE2D_DESC bd{};
-    bb->GetDesc(&bd);
-    bd.Usage = D3D11_USAGE_STAGING;
-    bd.BindFlags = 0;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    bd.MiscFlags = 0;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> stg_bb;
-    if (FAILED(device_->CreateTexture2D(&bd, nullptr, &stg_bb))) return;
-    context_->CopyResource(stg_bb.Get(), bb.Get());
-    D3D11_MAPPED_SUBRESOURCE mb{};
-    if (FAILED(context_->Map(stg_bb.Get(), 0, D3D11_MAP_READ, 0, &mb))) return;
-    std::ofstream ofs(capture_bmp_path, std::ios::binary | std::ios::trunc);
-    if (ofs.is_open()) {
-        uint32_t row_bytes = bd.Width * 3u;
-        uint32_t row_pad = (4u - (row_bytes & 3u)) & 3u;
-        uint32_t stride_out = row_bytes + row_pad;
-        uint32_t img_size = stride_out * bd.Height;
-        BITMAPFILEHEADER bfh{};
-        bfh.bfType = 0x4D42;
-        bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-        bfh.bfSize = bfh.bfOffBits + img_size;
-        BITMAPINFOHEADER bih{};
-        bih.biSize = sizeof(BITMAPINFOHEADER);
-        bih.biWidth = static_cast<LONG>(bd.Width);
-        bih.biHeight = -static_cast<LONG>(bd.Height);
-        bih.biPlanes = 1;
-        bih.biBitCount = 24;
-        bih.biCompression = BI_RGB;
-        bih.biSizeImage = img_size;
-        ofs.write(reinterpret_cast<const char*>(&bfh), sizeof(bfh));
-        ofs.write(reinterpret_cast<const char*>(&bih), sizeof(bih));
-        std::vector<uint8_t> row(stride_out, 0);
-        for (UINT y = 0; y < bd.Height; ++y) {
-            const uint8_t* src = static_cast<const uint8_t*>(mb.pData) + y * mb.RowPitch;
-            for (UINT x = 0; x < bd.Width; ++x) {
-                row[x * 3 + 0] = src[x * 4 + 0];
-                row[x * 3 + 1] = src[x * 4 + 1];
-                row[x * 3 + 2] = src[x * 4 + 2];
-            }
-            ofs.write(reinterpret_cast<const char*>(row.data()),
-                      static_cast<std::streamsize>(stride_out));
-        }
-    }
-    context_->Unmap(stg_bb.Get(), 0);
+    save_texture_image(device_.Get(), context_.Get(), bb.Get(), active_hdr_mode_, sdr_white_nits_,
+                       capture_path);
 }
 
 void D3DPipeline::draw_and_present_slot(int slot,
@@ -1425,6 +1478,16 @@ void D3DPipeline::draw_and_present_slot(int slot,
         cb.frameIndex = frame_index_;
         cb.exact1To1Npu = exact_1to1 ? 1u : 0u;
         cb.ssaaBlend = ssaa_blend;
+        cb.hdrCapture = hdr_capture_active_ ? 1u : 0u;
+        cb.hdrOutputMode = static_cast<uint32_t>(active_hdr_mode_);
+        cb.sdrWhiteNits = sdr_white_nits_;
+        if (active_hdr_mode_ == HdrOutputMode::Hdr10) {
+            cb.ditherScale = 0.5f / 1023.0f;
+        } else if (active_hdr_mode_ == HdrOutputMode::ScRgb) {
+            cb.ditherScale = 0.0f;
+        } else {
+            cb.ditherScale = 0.5f / 255.0f;
+        }
         std::memcpy(m.pData, &cb, sizeof(cb));
         context_->Unmap(cb_present_.Get(), 0);
     }
@@ -1489,8 +1552,14 @@ void D3DPipeline::draw_and_present_slot(int slot,
         ID3D11RenderTargetView* rtvs[] = {backbuffer_rtv_.Get()};
         context_->OMSetRenderTargets(1, rtvs, nullptr);
         context_->PSSetShaderResources(4, 1, &active_npu_srv);
-        context_->PSSetShader(exact_1to1 ? ps_npu_1to1_fast_.Get() : ps_npu_ssaa_fast_.Get(),
-                              nullptr, 0);
+        ID3D11PixelShader* fast_ps = nullptr;
+        if (active_hdr_mode_ == HdrOutputMode::ScRgb) {
+            fast_ps = exact_1to1 ? ps_npu_1to1_fast_scrgb_.Get() : ps_npu_ssaa_fast_scrgb_.Get();
+        } else {
+            // Both SDR (BGRA8) and HDR10 (PQ Rec.2020 R10G10B10A2) run ZERO-EXTRA-COST fast path!
+            fast_ps = exact_1to1 ? ps_npu_1to1_fast_.Get() : ps_npu_ssaa_fast_.Get();
+        }
+        context_->PSSetShader(fast_ps, nullptr, 0);
         context_->Draw(3, 0);
     } else {
         D3D11_VIEWPORT disp_vp{0.0f, 0.0f, static_cast<float>(disp_w_), static_cast<float>(disp_h_),
@@ -1521,11 +1590,13 @@ void D3DPipeline::draw_and_present_slot(int slot,
         context_->Draw(3, 0);
     }
 
-    // Tiny hardware-blended overlay quads (drawn ONLY over 1040x30 HUD / 20x26 cursor -> 0.005 ms,
-    // ZERO HUD/cursor register or ALU overhead on the 2,073,600 gameplay pixels!).
+    // Tiny hardware-blended overlay quads (HUD/Toast + Split Badges + Cursor -> ~0.005 ms,
+    // ZERO direct D2D backbuffer flushes, exact Windows SDR paper-white mapping in HDR10 & scRGB!).
     bool draw_hud_quad = (hud_rect[2] > 0.5f && hud_rect[3] > 0.5f && hud_srv != nullptr);
+    SplitBadgeQuads badges = hud_.update_split_badges(hud_metrics, draw_hud_quad);
+    bool draw_badges = (badges.left_srv != nullptr && badges.right_srv != nullptr);
     bool draw_cur_quad = hud_metrics.draw_virtual_cursor;
-    if (draw_hud_quad || draw_cur_quad) {
+    if (draw_hud_quad || draw_badges || draw_cur_quad) {
         ID3D11RenderTargetView* bb_only[] = {backbuffer_rtv_.Get(), nullptr};
         context_->OMSetRenderTargets(1, bb_only, nullptr);
         context_->OMSetBlendState(blend_premul_.Get(), nullptr, 0xFFFFFFFFu);
@@ -1535,6 +1606,20 @@ void D3DPipeline::draw_and_present_slot(int slot,
             context_->RSSetViewports(1, &hvp);
             context_->PSSetShaderResources(5, 1, &hud_srv);
             context_->PSSetShader(ps_hud_quad_.Get(), nullptr, 0);
+            context_->Draw(3, 0);
+        }
+        if (draw_badges) {
+            context_->PSSetShader(ps_hud_quad_.Get(), nullptr, 0);
+            D3D11_VIEWPORT lvp{badges.left_rect[0], badges.left_rect[1], badges.left_rect[2],
+                               badges.left_rect[3], 0.0f, 1.0f};
+            context_->RSSetViewports(1, &lvp);
+            context_->PSSetShaderResources(5, 1, &badges.left_srv);
+            context_->Draw(3, 0);
+
+            D3D11_VIEWPORT rvp{badges.right_rect[0], badges.right_rect[1], badges.right_rect[2],
+                               badges.right_rect[3], 0.0f, 1.0f};
+            context_->RSSetViewports(1, &rvp);
+            context_->PSSetShaderResources(5, 1, &badges.right_srv);
             context_->Draw(3, 0);
         }
         if (draw_cur_quad) {
@@ -1559,8 +1644,6 @@ void D3DPipeline::draw_and_present_slot(int slot,
     context_->PSSetShaderResources(0, 6, null_srvs);
     context_->OMSetRenderTargets(2, null_rtvs, nullptr);
 
-    hud_.render_dynamic_overlays(swap_chain_.Get(), hud_metrics, state.show_hud);
-
     if (present_done_evt_[slot]) {
         context_->End(present_done_evt_[slot].Get());
     }
@@ -1584,7 +1667,7 @@ void D3DPipeline::draw_and_present_slot(int slot,
     }
 
     if (!capture_bmp_path.empty()) {
-        capture_backbuffer_bmp(capture_bmp_path);
+        capture_backbuffer_image(capture_bmp_path);
     }
 
     // VBlank-Paced Present(1, 0) on live DWM-composited overlays eliminates ~11 FPS mailbox drops!

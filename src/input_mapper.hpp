@@ -22,6 +22,8 @@ enum class HotkeyAction : int {
     SplitLeft = 8,
     SplitRight = 9,
     EmergencyStop = 10,
+    ToggleHdr = 11,
+    Screenshot = 12,
 };
 
 struct CursorPoint {

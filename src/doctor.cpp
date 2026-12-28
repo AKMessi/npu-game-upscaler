@@ -2,7 +2,9 @@
 
 #include "d3d_pipeline.hpp"
 #include "graph_cache.hpp"
+#include "hdr_display.hpp"
 #include "npu_runner.hpp"
+#include "overlay_window.hpp"
 #include "telemetry_pdh.hpp"
 #include "winml_qnn.hpp"
 
@@ -42,8 +44,8 @@ int run_doctor(const AppConfig& cfg, bool verbose) {
               << "\n"
               << "  Display        : " << disp_w << "x" << disp_h << " (per-monitor DPI aware)\n";
 
-    // 2. D3D11 + DXGI + HLSL shaders
-    std::cout << "\n[Graphics & Shaders]\n";
+    // 2. D3D11 + DXGI + HLSL shaders + Display HDR Capabilities
+    std::cout << "\n[Graphics, Shaders & HDR Capabilities]\n";
     try {
         D3DPipeline pipe;
         pipe.initialize_device();
@@ -53,7 +55,40 @@ int run_doctor(const AppConfig& cfg, bool verbose) {
                   << (pipe.map_on_default_buffers() ? "SUPPORTED (MapOnDefaultBuffers=1)" : "staging fallback")
                   << "\n"
                   << "  GPU Scheduling : " << pipe.gpu_priority_label() << "\n"
-                  << "  HLSL Shaders   : OK (pack_2d/1d, PSNpuSsaaFast, PSNpu1To1Fast, PSNpuTemporal, PSHudQuad, PSCursorQuad)\n";
+                  << "  HLSL Shaders   : OK (SDR + HDR PQ Pack CS, PSNpuSsaaFast, PSNpu1To1Fast, "
+                     "PSNpuSsaaFastScrgb, PSNpu1To1FastScrgb, PSNpuTemporal, PSHudQuad, PSCursorQuad)\n";
+
+        auto displays = enumerate_display_hdr_info(pipe.factory());
+        for (size_t i = 0; i < displays.size(); ++i) {
+            const auto& d = displays[i];
+            bool on_batt = (_stricmp(hw.ac_line.c_str(), "battery") == 0);
+            auto rec_720 = choose_auto_preset(1280, 720, d.refresh_hz, on_batt);
+            auto rec_900 = choose_auto_preset(1600, 900, d.refresh_hz, on_batt);
+            std::cout << "  Monitor #" << i << "     : " << d.device_name << " (" << d.width << "x"
+                      << d.height << " @ " << d.refresh_hz << " Hz, " << d.bits_per_color << "-bit)\n"
+                      << "    Windows HDR  : "
+                      << (d.hdr_active ? "ACTIVE (G2084_NONE_P2020 -> auto HDR10 ready!)"
+                                       : "OFF (SDR Rec.709; enable Windows HDR or pass --hdr hdr10/scrgb)")
+                      << "\n"
+                      << "    Luminance    : min " << std::fixed << std::setprecision(2)
+                      << d.min_luminance_nits << " nits | peak " << std::setprecision(0)
+                      << d.max_luminance_nits << " nits | SDR White " << d.sdr_white_nits << " nits\n"
+                      << "    Auto Preset  : 720p -> " << preset_name(rec_720)
+                      << " | 900p -> " << preset_name(rec_900) << "\n";
+        }
+
+        // Probe real hidden swapchain color-space support for HDR10 and scRGB on this GPU/OS!
+        OverlayWindow probe_win;
+        probe_win.create_for_monitor_of(nullptr, /*visible=*/false, /*exclude_from_capture=*/true);
+        DisplayHdrInfo primary_hdr = query_display_hdr_info(pipe.factory(), nullptr);
+        pipe.create_swap_chain(probe_win.hwnd(), 640, 360, false, true, HdrOutputMode::Hdr10, &primary_hdr);
+        bool hdr10_ok = (pipe.active_hdr_mode() == HdrOutputMode::Hdr10 && pipe.hdr_colorspace_set());
+        pipe.create_swap_chain(probe_win.hwnd(), 640, 360, false, true, HdrOutputMode::ScRgb, &primary_hdr);
+        bool scrgb_ok = (pipe.active_hdr_mode() == HdrOutputMode::ScRgb && pipe.hdr_colorspace_set());
+        pipe.release_swap_chain();
+        probe_win.destroy();
+        std::cout << "  HDR SwapChain  : HDR10 (R10G10B10A2 PQ)=" << (hdr10_ok ? "SUPPORTED" : "fallback")
+                  << " | scRGB (FP16 Linear)=" << (scrgb_ok ? "SUPPORTED" : "fallback") << "\n";
     } catch (const std::exception& ex) {
         std::cout << "  D3D11/Shaders  : FAIL (" << ex.what() << ")\n";
         ++failures;
@@ -93,7 +128,8 @@ int run_doctor(const AppConfig& cfg, bool verbose) {
     // 5. Model Inventory
     std::cout << "\n[Model Presets]\n"
               << "  Model Dir      : " << cfg.resolve_model_dir().string() << "\n"
-              << "  Cache Dir      : " << cfg.resolve_cache_dir().string() << "\n";
+              << "  Cache Dir      : " << cfg.resolve_cache_dir().string() << "\n"
+              << "  Game Profiles  : " << cfg.profiles.size() << " configured\n";
     UpscalePreset npu_presets[] = {UpscalePreset::NpuSharp, UpscalePreset::NpuQuality,
                                    UpscalePreset::NpuAnime};
     std::filesystem::path proof_model;

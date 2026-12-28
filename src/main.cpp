@@ -4,13 +4,16 @@
 #include "d3d_pipeline.hpp"
 #include "doctor.hpp"
 #include "graph_cache.hpp"
+#include "hdr_display.hpp"
 #include "input_mapper.hpp"
 #include "npu_runner.hpp"
 #include "overlay_window.hpp"
 #include "telemetry_pdh.hpp"
+#include "tray_icon.hpp"
 
-#include <windows.h>
+#include <shellapi.h>
 #include <timeapi.h>
+#include <windows.h>
 #include <winrt/base.h>
 
 #include <algorithm>
@@ -22,6 +25,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -71,9 +75,40 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
+std::string query_window_exe_basename(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return {};
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return {};
+    wchar_t path_buf[MAX_PATH * 4]{};
+    DWORD len = static_cast<DWORD>(std::size(path_buf));
+    std::string result;
+    if (QueryFullProcessImageNameW(proc, 0, path_buf, &len) && len > 0) {
+        result = std::filesystem::path(path_buf).filename().string();
+    }
+    CloseHandle(proc);
+    return result;
+}
+
+std::string query_window_title(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    wchar_t title[512]{};
+    int len = GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+    if (len <= 0) return {};
+    return wide_to_utf8(std::wstring(title, static_cast<size_t>(len)));
+}
+
+bool is_on_battery() noexcept {
+    SYSTEM_POWER_STATUS sps{};
+    return GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0;
+}
+
 struct WindowEntry {
     HWND hwnd = nullptr;
     std::string title;
+    std::string exe_name;
     UINT client_w = 0;
     UINT client_h = 0;
 };
@@ -83,17 +118,16 @@ std::vector<WindowEntry> enumerate_capturable_windows() {
     EnumWindows(
         [](HWND h, LPARAM lp) -> BOOL {
             if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
-            wchar_t title_buf[512]{};
-            int len = GetWindowTextW(h, title_buf, static_cast<int>(std::size(title_buf)));
-            if (len <= 0) return TRUE;
+            std::string title = query_window_title(h);
+            if (title.empty()) return TRUE;
             RECT rc{};
             if (!GetClientRect(h, &rc)) return TRUE;
             LONG w = rc.right - rc.left;
             LONG hgt = rc.bottom - rc.top;
             if (w < 160 || hgt < 120) return TRUE;
             auto* out = reinterpret_cast<std::vector<WindowEntry>*>(lp);
-            out->push_back({h, wide_to_utf8(title_buf), static_cast<UINT>(w),
-                            static_cast<UINT>(hgt)});
+            out->push_back({h, std::move(title), query_window_exe_basename(h),
+                            static_cast<UINT>(w), static_cast<UINT>(hgt)});
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&list));
@@ -124,46 +158,50 @@ bool parse_resolution(const std::string& s, UINT& out_w, UINT& out_h) {
 
 void print_usage() {
     std::cout
-        << "npu-play — Production Hexagon NPU Real-Time Game Upscaler (Windows 11 ARM64)\n\n"
+        << "npu-play — Production Hexagon NPU Real-Time Game Upscaler (Windows 11 ARM64, SDR + HDR10/scRGB)\n\n"
         << "Usage:\n"
-        << "  npu-play [options]                     Start hotkey daemon (Ctrl+Alt+S scales focused game)\n"
+        << "  npu-play [options]                     Start hotkey daemon + tray (Ctrl+Alt+S scales focused game)\n"
         << "  npu-play scale --window <title>        Immediately scale a running game window\n"
         << "  npu-play --bench [bench options]       Run real end-to-end hardware benchmark\n"
-        << "  npu-play doctor [--verbose]            Verify WinML/QNN NPU, shaders, and models\n"
-        << "  npu-play list-windows                  List visible capturable windows\n"
-        << "  npu-play prepare-models [--res 540p,720p]  Pre-compile persistent QNN context caches\n\n"
+        << "  npu-play doctor [--verbose]            Verify WinML/QNN NPU, HDR displays, shaders, and models\n"
+        << "  npu-play list-windows                  List visible capturable windows + exe names\n"
+        << "  npu-play prepare-models [--res 720p,900p]  Pre-compile persistent QNN context caches\n\n"
         << "Options:\n"
         << "  --config <path>                        Path to config.toml\n"
-        << "  --preset <name>                        npu-sharp | npu-quality | npu-anime | gpu-sgsr | gpu-bicubic\n"
+        << "  --preset <name>                        auto | npu-sharp | npu-quality | npu-anime | gpu-sgsr | gpu-bicubic\n"
+        << "  --hdr <mode>                           auto | hdr10 | scrgb | off (default: auto live, off bench)\n"
         << "  --model <path>                         Explicit ONNX model path override\n"
         << "  --res <540p|720p|800p|900p|WxH>        Resolution for --bench (default: 540p)\n"
         << "  --frames <N>                           Measured frames for --bench (default: 300)\n"
         << "  --warmup <N>                           Warmup frames for --bench (default: 30)\n"
         << "  --rcas <0.0..1.0>                      Initial AMD RCAS sharpness (default: 0.35)\n"
         << "  --fit <aspect|fill|integer>            Viewport fit mode (default: aspect)\n"
-        << "  --temporal                             Enable Anti-Shimmer Temporal Stabilizer\n"
-        << "  --no-temporal                          Disable Anti-Shimmer Temporal Stabilizer (default)\n"
-        << "  --allow-capture                        Allow screen recorders (Adreno/OBS) to record overlay (default)\n"
-        << "  --exclude-capture                      Hide overlay from screen capture (WDA_EXCLUDEFROMCAPTURE)\n"
-        << "  --vsync / --vblank-paced               Force VBlank-paced Present(1,0) FIFO (default live)\n"
-        << "  --mailbox / --tearing                  Force raw Mailbox/Tearing Present(0) (default bench)\n"
-        << "  --compare                              Start with Split-Screen A/B Compare active\n"
+        << "  --hud <full|compact|off>               Telemetry HUD style (default: full)\n"
         << "  --no-hud                               Hide live Telemetry HUD bar\n"
-        << "  --save-frame <path.bmp>                Save final rendered benchmark frame as BMP\n"
+        << "  --temporal / --no-temporal             Enable/disable Anti-Shimmer Temporal Stabilizer\n"
+        << "  --allow-capture / --exclude-capture    Allow or block screen recorders (Adreno/OBS)\n"
+        << "  --vsync / --mailbox                    VBlank-paced Present(1,0) vs raw Mailbox Present(0)\n"
+        << "  --auto-rescale / --no-auto-rescale     Auto-resume scaling after Alt-Tab return (default: on)\n"
+        << "  --no-tray                              Disable System Tray icon in daemon mode\n"
+        << "  --screenshot-dir <dir>                 Output folder for Ctrl+Alt+P PNG screenshots\n"
+        << "  --compare                              Start with Split-Screen A/B Compare active\n"
+        << "  --save-frame <path.png|path.bmp>       Save final rendered benchmark frame (PNG or BMP)\n"
         << "  --gpu-stress                           Run synthetic 95-99% Adreno 3D stress load during --bench\n"
         << "  --staged-out-copy                      Copy NPU output via host buffer instead of direct Map\n"
         << "  --verbose                              Verbose ORT/QNN diagnostics\n\n"
         << "Global Hotkeys (configurable via config.toml):\n"
         << "  Ctrl+Alt+S        Scale / unscale focused game window\n"
         << "  Ctrl+Alt+M        Cycle preset (npu-sharp -> npu-quality -> npu-anime -> gpu-sgsr -> gpu-bicubic)\n"
+        << "  Ctrl+Alt+D        Cycle HDR pipeline (Auto -> HDR10 PQ -> scRGB FP16 -> SDR Off)\n"
+        << "  Ctrl+Alt+P        Save instant upscaled PNG screenshot (HDR tone-mapped automatically!)\n"
         << "  Ctrl+Alt+T        Toggle Anti-Shimmer Temporal Stabilizer\n"
         << "  Ctrl+Alt+C        Toggle Split-Screen A/B Compare (Ctrl+Alt+Left/Right to slide)\n"
         << "  Ctrl+Alt+Up/Down  Adjust AMD RCAS sharpness (+/- 0.05)\n"
-        << "  Ctrl+Alt+H        Toggle minimal live Telemetry HUD\n"
+        << "  Ctrl+Alt+H        Cycle Telemetry HUD (Full -> Compact -> Off)\n"
         << "  Ctrl+Alt+Esc      Emergency unscale & exit\n";
 }
 
-// Active scaling session managing WGC capture -> NPU HTP -> D3D11 overlay -> CursorMapper.
+// Active scaling session managing WGC capture (SDR/FP16 HDR) -> NPU HTP -> D3D11 overlay -> CursorMapper.
 class LiveScalingSession {
 public:
     LiveScalingSession(const AppConfig& cfg, D3DPipeline& pipe, VisualState& vstate,
@@ -174,15 +212,29 @@ public:
     }
 
     ~LiveScalingSession() {
-        stop();
+        stop(/*manual=*/true);
         if (poll_timer_) {
             CloseHandle(poll_timer_);
             poll_timer_ = nullptr;
         }
     }
 
-    void start(HWND target_hwnd) {
-        stop();
+    void show_toast(const std::string& text, double duration_sec = 2.2) {
+        toast_text_ = text;
+        toast_expires_ =
+            Clock::now() + std::chrono::milliseconds(static_cast<int>(duration_sec * 1000.0));
+    }
+
+    void request_screenshot() {
+        if (!active_) return;
+        std::string tag = std::string(preset_name(vstate_.preset)) + "_" +
+                          hdr_output_short_tag(pipe_.active_hdr_mode());
+        if (vstate_.split_compare) tag += "_split";
+        pending_screenshot_path_ = make_screenshot_path(cfg_.resolve_screenshot_dir(), tag);
+    }
+
+    void start(HWND target_hwnd, bool is_resume = false) {
+        stop(/*manual=*/false);
         if (!target_hwnd || !IsWindow(target_hwnd) || IsIconic(target_hwnd)) {
             throw std::runtime_error("Cannot scale minimized or invalid window");
         }
@@ -200,22 +252,59 @@ public:
         pending_resize_h_ = 0;
         pending_resize_frames_ = 0;
         tdr_recoveries_ = 0;
+        active_profile_name_.clear();
+        last_stop_was_focus_loss_ = false;
         timeBeginPeriod(1);
         timer_boosted_ = true;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        // Keep overlay hidden until NPU session & WGC capture are ready (never show an un-pumped window during cold compile!).
-        overlay_.create_for_monitor_of(target_hwnd_, /*visible=*/false,
-                                       /*exclude_from_capture=*/!cfg_.allow_screen_capture);
-        pipe_.create_swap_chain(overlay_.hwnd(), overlay_.width(), overlay_.height(),
-                                cfg_.allow_tearing, cfg_.vblank_paced);
+
+        std::string title = query_window_title(target_hwnd_);
+        std::string exe_name = query_window_exe_basename(target_hwnd_);
 
         RECT crc{};
         GetClientRect(target_hwnd_, &crc);
         client_w_ = (std::max<UINT>)(64, static_cast<UINT>(crc.right - crc.left));
         client_h_ = (std::max<UINT>)(64, static_cast<UINT>(crc.bottom - crc.top));
 
+        // Query monitor HDR capabilities, refresh rate, and Windows SDR White Level!
+        disp_hdr_ = query_display_hdr_info(pipe_.factory(), target_hwnd_);
+
+        // Apply matching [profile.<name>] from config.toml (unless resuming user's active tweaks)
+        bool use_auto_preset = cfg_.auto_preset;
+        if (!is_resume) {
+            if (const GameProfile* prof = match_game_profile(cfg_, exe_name, title)) {
+                active_profile_name_ = prof->name;
+                if (prof->preset_auto) {
+                    use_auto_preset = true;
+                } else if (prof->preset.has_value()) {
+                    use_auto_preset = false;
+                    vstate_.preset = *prof->preset;
+                }
+                if (prof->hdr_mode.has_value()) vstate_.hdr_mode = *prof->hdr_mode;
+                if (prof->fit_mode.has_value()) vstate_.fit_mode = *prof->fit_mode;
+                if (prof->rcas_sharpness.has_value()) vstate_.rcas_sharpness = *prof->rcas_sharpness;
+                if (prof->temporal_enabled.has_value()) vstate_.temporal_enabled = *prof->temporal_enabled;
+                std::cout << "[npu-play] Profile matched: \"" << prof->name << "\" (" << exe_name << ")\n";
+            }
+            if (use_auto_preset) {
+                vstate_.preset =
+                    choose_auto_preset(client_w_, client_h_, disp_hdr_.refresh_hz, is_on_battery());
+            }
+        }
+
+        HdrOutputMode resolved_hdr = resolve_hdr_output_mode(vstate_.hdr_mode, disp_hdr_);
+
+        // Keep overlay hidden until NPU session & WGC capture are ready (never show an un-pumped window during cold compile!).
+        overlay_.create_for_monitor_of(target_hwnd_, /*visible=*/false,
+                                       /*exclude_from_capture=*/!cfg_.allow_screen_capture);
+        pipe_.create_swap_chain(overlay_.hwnd(), overlay_.width(), overlay_.height(),
+                                cfg_.allow_tearing, cfg_.vblank_paced, resolved_hdr, &disp_hdr_);
+
+        bool want_hdr_fp16 = (pipe_.active_hdr_mode() != HdrOutputMode::Sdr);
+        capture_.start(target_hwnd_, pipe_.device(), want_hdr_fp16);
+        pipe_.set_hdr_capture_active(capture_.is_hdr_fp16());
+
         rebuild_npu_if_needed(/*force=*/true);
-        capture_.start(target_hwnd_, pipe_.device());
         overlay_.show();
         active_ = true;
         last_pdh_time_ = Clock::now();
@@ -223,14 +312,15 @@ public:
         frames_since_fps_ = 0;
         game_frames_since_fps_ = 0;
 
-        wchar_t title[256]{};
-        GetWindowTextW(target_hwnd_, title, static_cast<int>(std::size(title)));
         auto vp = pipe_.viewport_rect();
         std::ostringstream start_msg;
-        start_msg << "Scaling started: \"" << wide_to_utf8(title) << "\" (" << client_w_ << "x"
-                  << client_h_ << " -> " << static_cast<UINT>(std::round(vp.width)) << "x"
+        start_msg << "Scaling started: \"" << title << "\" (" << client_w_ << "x" << client_h_
+                  << " -> " << static_cast<UINT>(std::round(vp.width)) << "x"
                   << static_cast<UINT>(std::round(vp.height)) << " on " << overlay_.width() << "x"
-                  << overlay_.height() << ") | Preset: " << preset_display_label(vstate_.preset)
+                  << overlay_.height() << " @" << disp_hdr_.refresh_hz << "Hz) | Preset: "
+                  << preset_display_label(vstate_.preset)
+                  << " | Color: " << hdr_output_label(pipe_.active_hdr_mode())
+                  << (capture_.is_hdr_fp16() ? " [FP16 WGC->PQ NPU]" : " [BGRA8]")
                   << " | Async 3-Slot UMA: IN=" << (pipe_.uma_input_active() ? "ON" : "OFF")
                   << " OUT=" << (pipe_.uma_output_active() ? "ON" : "OFF")
                   << " | Present: " << (pipe_.vblank_paced() ? "VBlank-Paced (Sync=1, FIFO=2)"
@@ -239,6 +329,18 @@ public:
                   << " | Recording: " << (overlay_.excluded_from_capture() ? "Excluded" : "Allowed");
         std::cout << "[npu-play] " << start_msg.str() << "\n";
         log_event(cfg_.resolve_cache_dir(), start_msg.str());
+
+        if (is_resume) {
+            show_toast(std::string("Resumed: ") + preset_display_label(vstate_.preset) + " [" +
+                           hdr_output_short_tag(pipe_.active_hdr_mode()) + "]",
+                       1.8);
+        } else if (!active_profile_name_.empty()) {
+            show_toast("Profile \"" + active_profile_name_ + "\" | " +
+                           preset_display_label(vstate_.preset) + " [" +
+                           hdr_output_short_tag(pipe_.active_hdr_mode()) + "]",
+                       2.4);
+        }
+
         if (overlay_.display_mode_downscaled()) {
             std::cout << "[npu-play] WARNING: Windows display mode is currently "
                       << overlay_.width() << "x" << overlay_.height()
@@ -252,9 +354,13 @@ public:
         }
     }
 
-    void stop() noexcept {
+    void stop(bool manual = true) noexcept {
         if (!active_) return;
         active_ = false;
+        if (manual) {
+            last_stop_was_focus_loss_ = false;
+            last_focus_lost_hwnd_ = nullptr;
+        }
         pipe_.drain_async_pipeline();
         cursor_mapper_.release();
         capture_.stop();
@@ -271,6 +377,13 @@ public:
 
     bool is_active() const noexcept { return active_; }
     HWND target_hwnd() const noexcept { return target_hwnd_; }
+    bool last_stop_was_focus_loss() const noexcept { return last_stop_was_focus_loss_; }
+    HWND last_focus_lost_hwnd() const noexcept { return last_focus_lost_hwnd_; }
+    void clear_focus_loss_watch() noexcept {
+        last_stop_was_focus_loss_ = false;
+        last_focus_lost_hwnd_ = nullptr;
+    }
+    HdrOutputMode active_hdr_mode() const noexcept { return pipe_.active_hdr_mode(); }
 
     void on_preset_changed() {
         if (!active_) return;
@@ -278,13 +391,39 @@ public:
         pipe_.reset_temporal_history();
         try {
             rebuild_npu_if_needed(/*force=*/true);
+            show_toast(std::string("Preset -> ") + preset_display_label(vstate_.preset));
         } catch (const std::exception& ex) {
             std::cerr << "[npu-play] Preset switch error (" << ex.what()
                       << "); falling back to gpu-sgsr.\n";
             vstate_.preset = UpscalePreset::GpuSgsr;
             npu_runner_.reset();
             pipe_.ensure_frame_resources(client_w_, client_h_, 0, 0, 0, 0, vstate_.fit_mode);
+            show_toast("Preset fallback -> GPU-SGSR v1");
         }
+    }
+
+    void on_hdr_mode_changed() {
+        if (!active_ || !target_hwnd_) return;
+        pipe_.drain_async_pipeline();
+        capture_.stop();
+        disp_hdr_ = query_display_hdr_info(pipe_.factory(), target_hwnd_);
+        HdrOutputMode resolved = resolve_hdr_output_mode(vstate_.hdr_mode, disp_hdr_);
+        pipe_.create_swap_chain(overlay_.hwnd(), overlay_.width(), overlay_.height(),
+                                cfg_.allow_tearing, cfg_.vblank_paced, resolved, &disp_hdr_);
+        bool want_fp16 = (pipe_.active_hdr_mode() != HdrOutputMode::Sdr);
+        capture_.start(target_hwnd_, pipe_.device(), want_fp16);
+        pipe_.set_hdr_capture_active(capture_.is_hdr_fp16());
+        UINT nin_w = npu_runner_ ? static_cast<UINT>(npu_runner_->input_width()) : 0;
+        UINT nin_h = npu_runner_ ? static_cast<UINT>(npu_runner_->input_height()) : 0;
+        UINT nout_w = npu_runner_ ? static_cast<UINT>(npu_runner_->output_width()) : 0;
+        UINT nout_h = npu_runner_ ? static_cast<UINT>(npu_runner_->output_height()) : 0;
+        pipe_.ensure_frame_resources(client_w_, client_h_, nin_w, nin_h, nout_w, nout_h,
+                                     vstate_.fit_mode);
+        pipe_.reset_temporal_history();
+        std::string msg = std::string("HDR -> ") + hdr_mode_name(vstate_.hdr_mode) + " (" +
+                          hdr_output_label(pipe_.active_hdr_mode()) + ")";
+        std::cout << "[npu-play] " << msg << "\n";
+        show_toast(msg);
     }
 
     void on_visual_param_changed(bool reset_history = false) {
@@ -292,20 +431,22 @@ public:
     }
 
     // Runs one tick of the event-driven 3-slot async overlapped live scaling loop!
-    // Returns false if session auto-stopped (target closed, minimized, or lost foreground focus).
     bool tick(const AsyncPdhMonitor& pdh) {
         if (!active_) return false;
 
-        // Crash-proof & ergonomic Alt-Tab / focus-loss / exit auto-unscale!
         if (!IsWindow(target_hwnd_) || IsIconic(target_hwnd_) || capture_.target_closed()) {
             std::cout << "[npu-play] Target window closed or minimized -> auto-unscaling.\n";
-            stop();
+            stop(/*manual=*/true);
             return false;
         }
         HWND fg = GetForegroundWindow();
         if (fg != target_hwnd_ && fg != overlay_.hwnd()) {
-            std::cout << "[npu-play] Target window lost focus (Alt-Tab) -> auto-unscaling.\n";
-            stop();
+            HWND lost_hwnd = target_hwnd_;
+            std::cout << "[npu-play] Target window lost focus (Alt-Tab) -> auto-unscaling"
+                      << (cfg_.auto_rescale_on_return ? " (will auto-resume on return).\n" : ".\n");
+            stop(/*manual=*/false);
+            last_stop_was_focus_loss_ = true;
+            last_focus_lost_hwnd_ = lost_hwnd;
             return false;
         }
 
@@ -316,6 +457,10 @@ public:
                                                      cfg_.cursor_idle_hide_sec, virt_cx, virt_cy);
             last_npu_pct_ = pdh.npu_percent();
             last_gpu_pct_ = pdh.gpu_process_percent();
+
+            if (!toast_text_.empty() && Clock::now() >= toast_expires_) {
+                toast_text_.clear();
+            }
 
             HudMetrics hud{};
             hud.capture_ms = smooth_cap_ms_;
@@ -334,6 +479,10 @@ public:
             hud.temporal_enabled = vstate_.temporal_enabled;
             hud.split_compare = vstate_.split_compare;
             hud.split_position = vstate_.split_position;
+            hud.hud_mode = vstate_.hud_mode;
+            hud.hdr_output_mode = pipe_.active_hdr_mode();
+            hud.active_profile_name = active_profile_name_;
+            hud.toast_text = toast_text_;
             hud.src_w = client_w_;
             hud.src_h = client_h_;
             hud.npu_w = npu_runner_ ? static_cast<UINT>(npu_runner_->output_width()) : 0;
@@ -345,6 +494,26 @@ public:
             hud.cursor_x = virt_cx;
             hud.cursor_y = virt_cy;
             return hud;
+        };
+
+        auto consume_pending_screenshot = [&]() -> std::filesystem::path {
+            std::filesystem::path p;
+            if (!pending_screenshot_path_.empty()) {
+                p = std::move(pending_screenshot_path_);
+                pending_screenshot_path_.clear();
+            }
+            return p;
+        };
+
+        auto notify_screenshot_done = [&](const std::filesystem::path& p) {
+            if (p.empty()) return;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                std::cout << "[npu-play] Screenshot saved: " << p.string() << "\n";
+                show_toast("Saved PNG: " + p.filename().string(), 2.5);
+            } else {
+                show_toast("Screenshot failed", 2.0);
+            }
         };
 
         auto record_presented = [&](const FrameTimingsMs& timings, uint64_t game_frames_cov) {
@@ -384,7 +553,6 @@ public:
             overlay_.show();
         };
 
-        // Non-blocking WGC pull with debounced resize detection (ignores <160x120 cutscene glitches).
         UINT resize_to_w = 0, resize_to_h = 0;
         auto try_pull_wgc = [&](PiggybackFrame& out) -> bool {
             auto t0 = Clock::now();
@@ -419,9 +587,7 @@ public:
             return true;
         };
 
-        // --------------------------------------------------------------------
-        // PATH A: Pure GPU Presets (gpu-sgsr / gpu-bicubic) — Direct zero-NPU path
-        // --------------------------------------------------------------------
+        // PATH A: Pure GPU Presets (gpu-sgsr / gpu-bicubic)
         if (!preset_uses_npu(vstate_.preset) || !npu_runner_) {
             auto t_cap0 = Clock::now();
             CapturedFrame cf{};
@@ -450,30 +616,29 @@ public:
             }
             pending_resize_frames_ = 0;
             auto hud = build_hud();
+            auto snap = consume_pending_screenshot();
             auto timings =
-                pipe_.process_and_present(cf.texture.Get(), crop, nullptr, vstate_, hud);
+                pipe_.process_and_present(cf.texture.Get(), crop, nullptr, vstate_, hud, snap);
+            notify_screenshot_done(snap);
             timings.capture_ms = cap_ms;
             if (!timings.skipped) record_presented(timings, 1 + cf.dropped_since_last);
             return true;
         }
 
-        // --------------------------------------------------------------------
-        // PATH B: TRUE 3-SLOT ASYNC OVERLAPPED + VBLANK-PACED ZERO-COLLISION ENGINE (v4)!
-        //   - ISOLATED Present(N) command buffer (0 cross-process WGC fences -> instant 0.64ms!)
-        //   - VBlank-Paced Present(1,0) FIFO=2 eliminates ~11 FPS DWM mailbox discards!
-        //   - Non-blocking DXGI latency_waitable_ integrated into MsgWaitForMultipleObjectsEx!
-        //   - Decoupled NPU completion FIFO -> Hexagon NPU never stalls while waiting on VBlank!
-        // --------------------------------------------------------------------
+        // PATH B: TRUE 3-SLOT ASYNC OVERLAPPED + VBLANK-PACED ZERO-COLLISION ENGINE (SDR + HDR10/scRGB)
         bool did_work = false;
 
-        // 1. Present any completed Hexagon NPU frame (+ fuse next WGC pack into same 0.75ms GPU batch!)
         if (pipe_.has_ready_present()) {
             FrameTimingsMs timings{};
             uint64_t cov = 0;
             auto hud = build_hud();
-            if (pipe_.try_present_completed_async(vstate_, hud, timings, cov, try_pull_wgc)) {
+            auto snap = consume_pending_screenshot();
+            if (pipe_.try_present_completed_async(vstate_, hud, timings, cov, try_pull_wgc, snap)) {
+                notify_screenshot_done(snap);
                 record_presented(timings, cov);
                 did_work = true;
+            } else if (!snap.empty()) {
+                pending_screenshot_path_ = std::move(snap);
             }
             if (resize_to_w > 0 && resize_to_h > 0) {
                 apply_resize(resize_to_w, resize_to_h);
@@ -481,12 +646,10 @@ public:
             }
         }
 
-        // 2. Harvest NPU completion & promote any finished GPU Pack slot -> Hexagon NPU Worker!
         if (pipe_.pump_packed_to_npu(npu_runner_.get(), vstate_)) {
             did_work = true;
         }
 
-        // 3. Dispatch next WGC Pack in its OWN isolated command buffer (never delays Present!)
         if (pipe_.can_accept_pack(vstate_.temporal_enabled)) {
             PiggybackFrame pf{};
             if (try_pull_wgc(pf) && pf.texture) {
@@ -494,7 +657,6 @@ public:
                                             pf.capture_ms, pf.game_frames_covered,
                                             /*flush_now=*/true)) {
                     did_work = true;
-                    // Quick non-blocking check in case GPU Pack finished instantly (idle GPU ~0.1ms!)
                     pipe_.pump_packed_to_npu(npu_runner_.get(), vstate_);
                 }
             }
@@ -504,7 +666,6 @@ public:
             }
         }
 
-        // 4. Event-driven zero-CPU-burn wait on NPU done, DXGI VBlank slot, WGC frame, or 0.4ms pack poll!
         if (!did_work) {
             HANDLE waits[4]{};
             DWORD n_waits = 0;
@@ -526,7 +687,7 @@ public:
             DWORD timeout_ms = 8;
             if (pipe_.has_packing_slot() && poll_timer_) {
                 LARGE_INTEGER due{};
-                due.QuadPart = -4000;  // 0.4 ms sub-millisecond poll ONLY while a GPU pack is in flight!
+                due.QuadPart = -4000;
                 SetWaitableTimer(poll_timer_, &due, 0, nullptr, nullptr, FALSE);
                 waits[n_waits++] = poll_timer_;
                 timeout_ms = 2;
@@ -536,7 +697,6 @@ public:
             if (pres_wait_idx != static_cast<DWORD>(-1) && wr == WAIT_OBJECT_0 + pres_wait_idx) {
                 pipe_.mark_present_slot_acquired();
             }
-            // Keep idle cursor auto-hide responsive even when game isn't submitting frames.
             if (!pipe_.has_in_flight_work()) {
                 float cx = 0.0f, cy = 0.0f;
                 cursor_mapper_.update(target_hwnd_, pipe_.viewport_rect(), overlay_.monitor_rect(),
@@ -553,13 +713,13 @@ public:
         log_event(cfg_.resolve_cache_dir(),
                   "GPU TDR / device-removed detected -> attempting automatic recovery #" +
                       std::to_string(tdr_recoveries_));
-        stop();
+        stop(/*manual=*/false);
         try {
             Sleep(150);
             pipe_.reinitialize_device();
             if (prev_target && IsWindow(prev_target) && !IsIconic(prev_target) &&
                 GetForegroundWindow() == prev_target) {
-                start(prev_target);
+                start(prev_target, /*is_resume=*/true);
                 return true;
             }
         } catch (const std::exception& ex) {
@@ -623,6 +783,14 @@ private:
     bool active_ = false;
     bool timer_boosted_ = false;
     HWND target_hwnd_ = nullptr;
+    bool last_stop_was_focus_loss_ = false;
+    HWND last_focus_lost_hwnd_ = nullptr;
+    DisplayHdrInfo disp_hdr_{};
+    std::string active_profile_name_;
+    std::string toast_text_;
+    Clock::time_point toast_expires_{};
+    std::filesystem::path pending_screenshot_path_;
+
     UINT client_w_ = 0;
     UINT client_h_ = 0;
     UINT pending_resize_w_ = 0;
@@ -709,10 +877,7 @@ int run_prepare_models(const AppConfig& cfg, const std::string& res_list, bool v
 int main(int argc, char** argv) {
     using namespace npu_play;
 
-    // Crucial on Windows 11 high-DPI laptops (e.g. 1920x1200 @ 125% = 1536x960 logical):
-    // always operate in true physical display pixels!
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    // Prevent Windows DWM from replacing a live fullscreen DirectX overlay with a bogus "not responding" Ghost window.
     DisableProcessWindowsGhosting();
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     OverlayWindow::install_crash_safety_handlers();
@@ -721,8 +886,11 @@ int main(int argc, char** argv) {
     std::string mode = "daemon";
     std::string window_query;
     std::string preset_arg;
+    std::string hdr_arg;
+    std::string hud_arg;
     std::string fit_arg;
     std::filesystem::path model_override;
+    std::filesystem::path screenshot_dir_override;
     std::string res_arg = "540p";
     std::string prepare_res = "540p,720p";
     int bench_frames = 300;
@@ -731,6 +899,8 @@ int main(int argc, char** argv) {
     int temporal_override = -1;
     int capture_override = -1;
     int vblank_override = -1;
+    int auto_rescale_override = -1;
+    int tray_override = -1;
     bool start_compare = false;
     bool no_hud = false;
     bool direct_out_map = true;
@@ -765,8 +935,14 @@ int main(int argc, char** argv) {
             if (mode == "daemon") mode = "scale";
         } else if (a == "--preset") {
             preset_arg = next_arg();
+        } else if (a == "--hdr") {
+            hdr_arg = next_arg();
+        } else if (a == "--hud") {
+            hud_arg = next_arg();
         } else if (a == "--model") {
             model_override = next_arg();
+        } else if (a == "--screenshot-dir") {
+            screenshot_dir_override = next_arg();
         } else if (a == "--res") {
             res_arg = next_arg();
             prepare_res = res_arg;
@@ -790,6 +966,12 @@ int main(int argc, char** argv) {
             vblank_override = 1;
         } else if (a == "--mailbox" || a == "--tearing") {
             vblank_override = 0;
+        } else if (a == "--auto-rescale") {
+            auto_rescale_override = 1;
+        } else if (a == "--no-auto-rescale") {
+            auto_rescale_override = 0;
+        } else if (a == "--no-tray") {
+            tray_override = 0;
         } else if (a == "--test-cursor") {
             test_cursor = true;
         } else if (a == "--gpu-stress") {
@@ -815,14 +997,32 @@ int main(int argc, char** argv) {
 
     try {
         AppConfig cfg = load_config(config_path);
-        if (!preset_arg.empty()) cfg.default_preset = parse_preset(preset_arg, cfg.default_preset);
+        if (!preset_arg.empty()) {
+            if (is_auto_preset_token(preset_arg)) {
+                cfg.auto_preset = true;
+            } else {
+                cfg.auto_preset = false;
+                cfg.default_preset = parse_preset(preset_arg, cfg.default_preset);
+            }
+        }
+        if (!hdr_arg.empty()) cfg.hdr_mode = parse_hdr_mode(hdr_arg, cfg.hdr_mode);
+        if (!hud_arg.empty()) {
+            cfg.hud_mode = parse_hud_mode(hud_arg, cfg.hud_mode);
+            cfg.show_hud = (cfg.hud_mode != HudMode::Off);
+        }
         if (!fit_arg.empty()) cfg.fit_mode = parse_fit_mode(fit_arg, cfg.fit_mode);
+        if (!screenshot_dir_override.empty()) cfg.screenshot_dir = screenshot_dir_override;
         if (rcas_override >= 0.0f) cfg.rcas_sharpness = rcas_override;
         if (temporal_override >= 0) cfg.temporal_enabled = (temporal_override == 1);
         if (capture_override >= 0) cfg.allow_screen_capture = (capture_override == 1);
         if (vblank_override >= 0) cfg.vblank_paced = (vblank_override == 1);
+        if (auto_rescale_override >= 0) cfg.auto_rescale_on_return = (auto_rescale_override == 1);
+        if (tray_override >= 0) cfg.tray_enabled = (tray_override == 1);
         if (start_compare) cfg.split_compare = true;
-        if (no_hud) cfg.show_hud = false;
+        if (no_hud) {
+            cfg.show_hud = false;
+            cfg.hud_mode = HudMode::Off;
+        }
 
         if (mode == "doctor") {
             return run_doctor(cfg, verbose);
@@ -832,7 +1032,9 @@ int main(int argc, char** argv) {
             auto wins = enumerate_capturable_windows();
             std::cout << "Capturable Windows (" << wins.size() << "):\n";
             for (const auto& w : wins) {
-                std::cout << "  [" << w.client_w << "x" << w.client_h << "] " << w.title << "\n";
+                std::cout << "  [" << w.client_w << "x" << w.client_h << "] " << w.title;
+                if (!w.exe_name.empty()) std::cout << "  (" << w.exe_name << ")";
+                std::cout << "\n";
             }
             return 0;
         }
@@ -847,7 +1049,9 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --res value: " << res_arg << "\n";
                 return 2;
             }
-            bopts.preset = cfg.default_preset;
+            bopts.preset = cfg.auto_preset
+                               ? choose_auto_preset(bopts.width, bopts.height, 60, is_on_battery())
+                               : cfg.default_preset;
             bopts.model_override = model_override;
             bopts.measured_frames = bench_frames;
             bopts.warmup_frames = bench_warmup;
@@ -858,7 +1062,8 @@ int main(int argc, char** argv) {
             bopts.direct_output_map = direct_out_map;
             bopts.test_cursor = test_cursor;
             bopts.gpu_stress = gpu_stress;
-            bopts.vblank_paced = (vblank_override == 1);  // Bench defaults to uncapped throughput unless --vsync passed
+            bopts.vblank_paced = (vblank_override == 1);
+            bopts.hdr_mode = hdr_arg.empty() ? HdrMode::Off : cfg.hdr_mode;
             bopts.save_frame_bmp = save_frame_bmp;
             bopts.verbose = verbose;
 
@@ -867,7 +1072,7 @@ int main(int argc, char** argv) {
             return report.passed ? 0 : 1;
         }
 
-        // Live interactive mode (hotkey daemon or immediate --window scale)
+        // Live interactive mode (hotkey daemon + optional system tray or immediate --window scale)
         D3DPipeline pipe;
         pipe.initialize_device();
 
@@ -875,6 +1080,8 @@ int main(int argc, char** argv) {
         vstate.preset = cfg.default_preset;
         vstate.split_reference = cfg.split_reference;
         vstate.fit_mode = cfg.fit_mode;
+        vstate.hdr_mode = cfg.hdr_mode;
+        vstate.hud_mode = cfg.hud_mode;
         vstate.rcas_sharpness = cfg.rcas_sharpness;
         vstate.temporal_enabled = cfg.temporal_enabled;
         vstate.temporal_strength = cfg.temporal_strength;
@@ -890,20 +1097,93 @@ int main(int argc, char** argv) {
         hotkeys.register_from_config(cfg);
         AsyncPdhMonitor pdh;
 
-        std::cout << "npu-play live ready! Preset: " << preset_display_label(vstate.preset)
+        // Lightweight System Tray icon (runs on this thread's message loop — zero overhead!)
+        TrayIcon tray;
+        if (cfg.tray_enabled) {
+            TrayCallbacks tcb{};
+            tcb.get_state = [&]() {
+                TrayStateSnapshot s{};
+                s.preset = vstate.preset;
+                s.hdr_mode = vstate.hdr_mode;
+                s.hud_mode = vstate.hud_mode;
+                s.temporal_enabled = vstate.temporal_enabled;
+                s.auto_rescale_on_return = cfg.auto_rescale_on_return;
+                s.scaling_active = session.is_active();
+                if (session.is_active()) {
+                    s.active_status_line =
+                        std::string("ACTIVE: ") + preset_display_label(vstate.preset) + " [" +
+                        hdr_output_short_tag(session.active_hdr_mode()) + "]";
+                } else {
+                    s.active_status_line = "npu-play Ready (Press " + cfg.hk_toggle_scale.spec + ")";
+                }
+                return s;
+            };
+            tcb.set_preset = [&](UpscalePreset p) {
+                vstate.preset = p;
+                std::cout << "[npu-play] Preset -> " << preset_display_label(vstate.preset) << "\n";
+                session.on_preset_changed();
+            };
+            tcb.set_hdr_mode = [&](HdrMode hm) {
+                vstate.hdr_mode = hm;
+                std::cout << "[npu-play] HDR Mode -> " << hdr_mode_name(hm) << "\n";
+                session.on_hdr_mode_changed();
+            };
+            tcb.set_hud_mode = [&](HudMode hm) {
+                vstate.hud_mode = hm;
+                vstate.show_hud = (hm != HudMode::Off);
+                std::cout << "[npu-play] Telemetry HUD -> " << hud_mode_name(hm) << "\n";
+                session.show_toast(std::string("HUD -> ") + hud_mode_name(hm));
+            };
+            tcb.toggle_temporal = [&]() {
+                vstate.temporal_enabled = !vstate.temporal_enabled;
+                std::cout << "[npu-play] Temporal Anti-Shimmer -> "
+                          << (vstate.temporal_enabled ? "ON" : "OFF") << "\n";
+                session.on_visual_param_changed(/*reset_history=*/true);
+                session.show_toast(std::string("Temporal -> ") +
+                                   (vstate.temporal_enabled ? "ON" : "OFF"));
+            };
+            tcb.toggle_auto_rescale = [&]() {
+                cfg.auto_rescale_on_return = !cfg.auto_rescale_on_return;
+                std::cout << "[npu-play] Auto-Rescale on Alt-Tab Return -> "
+                          << (cfg.auto_rescale_on_return ? "ON" : "OFF") << "\n";
+                if (!cfg.auto_rescale_on_return) session.clear_focus_loss_watch();
+            };
+            tcb.open_config = [&]() {
+                ShellExecuteW(nullptr, L"open", config_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            };
+            tcb.open_screenshots = [&]() {
+                auto sdir = cfg.resolve_screenshot_dir();
+                std::error_code ec;
+                std::filesystem::create_directories(sdir, ec);
+                ShellExecuteW(nullptr, L"open", sdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            };
+            tcb.exit_app = [&]() {
+                session.stop(/*manual=*/true);
+                OverlayWindow::request_emergency_exit();
+            };
+            tray.create(std::move(tcb));
+        }
+
+        std::cout << "npu-play live ready! Preset: "
+                  << (cfg.auto_preset ? "Auto (Res/Hz-Aware)" : preset_display_label(vstate.preset))
+                  << " | HDR: " << hdr_mode_name(vstate.hdr_mode)
                   << " | RCAS: " << std::fixed << std::setprecision(2) << vstate.rcas_sharpness
                   << " | Temporal: " << (vstate.temporal_enabled ? "ON" : "OFF")
-                  << " | Recording: " << (cfg.allow_screen_capture ? "Allowed" : "Excluded") << "\n"
+                  << " | Recording: " << (cfg.allow_screen_capture ? "Allowed" : "Excluded")
+                  << " | Profiles: " << cfg.profiles.size() << "\n"
                   << "Press " << cfg.hk_toggle_scale.spec
                   << " while focused on any windowed/borderless game to scale/unscale.\n"
-                  << "Press Ctrl+Alt+Esc or Ctrl+C to exit cleanly.\n";
+                  << "Hotkeys: " << cfg.hk_cycle_preset.spec << " Preset | "
+                  << cfg.hk_toggle_hdr.spec << " HDR | " << cfg.hk_screenshot.spec
+                  << " Screenshot | " << cfg.hk_toggle_hud.spec << " HUD | Ctrl+Alt+Esc Exit\n";
 
         if (mode == "scale" && !window_query.empty()) {
             auto wins = enumerate_capturable_windows();
             std::string q = to_lower_ascii(window_query);
             HWND found = nullptr;
             for (const auto& w : wins) {
-                if (to_lower_ascii(w.title).find(q) != std::string::npos) {
+                if (to_lower_ascii(w.title).find(q) != std::string::npos ||
+                    to_lower_ascii(w.exe_name).find(q) != std::string::npos) {
                     found = w.hwnd;
                     break;
                 }
@@ -917,15 +1197,23 @@ int main(int argc, char** argv) {
             session.start(found);
         }
 
+        // State for Smart Auto-Rescale on Alt-Tab return & Profile auto_scale watchlist
+        HWND manually_stopped_hwnd = nullptr;
+        HWND watch_candidate_hwnd = nullptr;
+        Clock::time_point watch_candidate_since{};
+
         while (!OverlayWindow::emergency_exit_requested()) {
             hotkeys.poll([&](HotkeyAction act) {
                 switch (act) {
                     case HotkeyAction::ToggleScale:
                         if (session.is_active()) {
-                            session.stop();
+                            manually_stopped_hwnd = session.target_hwnd();
+                            session.stop(/*manual=*/true);
                         } else {
                             HWND fg = GetForegroundWindow();
                             if (fg) {
+                                manually_stopped_hwnd = nullptr;
+                                session.clear_focus_loss_watch();
                                 try {
                                     session.start(fg);
                                 } catch (const std::exception& ex) {
@@ -941,16 +1229,31 @@ int main(int argc, char** argv) {
                                   << "\n";
                         session.on_preset_changed();
                         break;
+                    case HotkeyAction::ToggleHdr:
+                        vstate.hdr_mode = next_hdr_mode(vstate.hdr_mode);
+                        std::cout << "[npu-play] HDR Mode -> " << hdr_mode_name(vstate.hdr_mode)
+                                  << "\n";
+                        session.on_hdr_mode_changed();
+                        break;
+                    case HotkeyAction::Screenshot:
+                        if (session.is_active()) {
+                            session.request_screenshot();
+                        }
+                        break;
                     case HotkeyAction::ToggleTemporal:
                         vstate.temporal_enabled = !vstate.temporal_enabled;
                         std::cout << "[npu-play] Temporal Anti-Shimmer -> "
                                   << (vstate.temporal_enabled ? "ON" : "OFF") << "\n";
                         session.on_visual_param_changed(/*reset_history=*/true);
+                        session.show_toast(std::string("Temporal -> ") +
+                                           (vstate.temporal_enabled ? "ON" : "OFF"));
                         break;
                     case HotkeyAction::ToggleCompare:
                         vstate.split_compare = !vstate.split_compare;
                         std::cout << "[npu-play] Split-Screen A/B Compare -> "
                                   << (vstate.split_compare ? "ON" : "OFF") << "\n";
+                        session.show_toast(std::string("Split A/B Compare -> ") +
+                                           (vstate.split_compare ? "ON" : "OFF"));
                         break;
                     case HotkeyAction::RcasUp:
                         vstate.rcas_sharpness =
@@ -959,6 +1262,12 @@ int main(int argc, char** argv) {
                         std::cout << "[npu-play] AMD RCAS -> " << std::fixed << std::setprecision(2)
                                   << vstate.rcas_sharpness << "\n";
                         session.on_visual_param_changed(/*reset_history=*/true);
+                        {
+                            char tbuf[64]{};
+                            std::snprintf(tbuf, sizeof(tbuf), "AMD RCAS Sharpness -> %.2f",
+                                          vstate.rcas_sharpness);
+                            session.show_toast(tbuf, 1.5);
+                        }
                         break;
                     case HotkeyAction::RcasDown:
                         vstate.rcas_sharpness =
@@ -967,11 +1276,20 @@ int main(int argc, char** argv) {
                         std::cout << "[npu-play] AMD RCAS -> " << std::fixed << std::setprecision(2)
                                   << vstate.rcas_sharpness << "\n";
                         session.on_visual_param_changed(/*reset_history=*/true);
+                        {
+                            char tbuf[64]{};
+                            std::snprintf(tbuf, sizeof(tbuf), "AMD RCAS Sharpness -> %.2f",
+                                          vstate.rcas_sharpness);
+                            session.show_toast(tbuf, 1.5);
+                        }
                         break;
                     case HotkeyAction::ToggleHud:
-                        vstate.show_hud = !vstate.show_hud;
+                        vstate.hud_mode = next_hud_mode(vstate.hud_mode);
+                        vstate.show_hud = (vstate.hud_mode != HudMode::Off);
                         std::cout << "[npu-play] Telemetry HUD -> "
-                                  << (vstate.show_hud ? "ON" : "OFF") << "\n";
+                                  << hud_mode_name(vstate.hud_mode) << "\n";
+                        session.show_toast(std::string("HUD -> ") + hud_mode_name(vstate.hud_mode),
+                                           1.5);
                         break;
                     case HotkeyAction::SplitLeft:
                         vstate.split_position = std::clamp(vstate.split_position - 0.05f, 0.05f, 0.95f);
@@ -980,13 +1298,14 @@ int main(int argc, char** argv) {
                         vstate.split_position = std::clamp(vstate.split_position + 0.05f, 0.05f, 0.95f);
                         break;
                     case HotkeyAction::EmergencyStop:
-                        session.stop();
+                        session.stop(/*manual=*/true);
                         OverlayWindow::request_emergency_exit();
                         break;
                 }
             });
 
             if (session.is_active()) {
+                watch_candidate_hwnd = nullptr;
                 try {
                     session.tick(pdh);
                 } catch (const DeviceLostError& ex) {
@@ -1003,7 +1322,7 @@ int main(int argc, char** argv) {
                         << "): " << winrt::to_string(ex.message());
                     std::cerr << "[npu-play] " << oss.str() << " -> auto-unscaling safely.\n";
                     log_event(cfg.resolve_cache_dir(), oss.str());
-                    session.stop();
+                    session.stop(/*manual=*/true);
                 } catch (const std::exception& ex) {
                     std::cerr << "[npu-play] Frame error: " << ex.what()
                               << " -> auto-unscaling safely.\n";
@@ -1011,15 +1330,60 @@ int main(int argc, char** argv) {
                     if (pipe.is_device_removed()) {
                         session.recover_from_device_lost();
                     } else {
-                        session.stop();
+                        session.stop(/*manual=*/true);
                     }
                 }
             } else {
-                Sleep(15);
+                // Idle daemon checks:
+                //   1) Smart Auto-Rescale on Alt-Tab return (450 ms settle delay)
+                //   2) Per-game [profile.*] auto_scale = true watchlist
+                HWND fg = GetForegroundWindow();
+                if (manually_stopped_hwnd && !IsWindow(manually_stopped_hwnd)) {
+                    manually_stopped_hwnd = nullptr;
+                }
+                if (fg && IsWindow(fg) && !IsIconic(fg) && fg != manually_stopped_hwnd) {
+                    bool wants_resume = cfg.auto_rescale_on_return &&
+                                        session.last_stop_was_focus_loss() &&
+                                        fg == session.last_focus_lost_hwnd();
+                    int delay_ms = 450;
+                    bool wants_profile_auto = false;
+                    if (!wants_resume && !cfg.profiles.empty()) {
+                        std::string exe = query_window_exe_basename(fg);
+                        std::string ttl = query_window_title(fg);
+                        if (const GameProfile* p = match_game_profile(cfg, exe, ttl)) {
+                            if (p->auto_scale.value_or(false)) {
+                                wants_profile_auto = true;
+                                delay_ms = p->auto_scale_delay_ms;
+                            }
+                        }
+                    }
+
+                    if (wants_resume || wants_profile_auto) {
+                        if (fg != watch_candidate_hwnd) {
+                            watch_candidate_hwnd = fg;
+                            watch_candidate_since = Clock::now();
+                        } else if (ms_since(watch_candidate_since) >= static_cast<double>(delay_ms)) {
+                            watch_candidate_hwnd = nullptr;
+                            try {
+                                session.start(fg, /*is_resume=*/wants_resume);
+                            } catch (const std::exception& ex) {
+                                std::cerr << "[npu-play] Auto-scale skipped: " << ex.what() << "\n";
+                                session.clear_focus_loss_watch();
+                                manually_stopped_hwnd = fg;
+                            }
+                        }
+                    } else {
+                        watch_candidate_hwnd = nullptr;
+                    }
+                } else {
+                    watch_candidate_hwnd = nullptr;
+                }
+                Sleep(20);
             }
         }
 
-        session.stop();
+        tray.destroy();
+        session.stop(/*manual=*/true);
         return 0;
     } catch (const winrt::hresult_error& ex) {
         ClipCursor(nullptr);

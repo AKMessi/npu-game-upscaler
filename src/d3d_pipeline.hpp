@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "hdr_display.hpp"
 #include "hud_d2d.hpp"
 #include "npu_runner.hpp"
 
@@ -53,6 +54,8 @@ struct VisualState {
     UpscalePreset preset = UpscalePreset::NpuSharp;
     UpscalePreset split_reference = UpscalePreset::GpuBicubic;
     FitMode fit_mode = FitMode::Aspect;
+    HdrMode hdr_mode = HdrMode::Auto;
+    HudMode hud_mode = HudMode::Full;
     float rcas_sharpness = 0.35f;
     bool temporal_enabled = false;
     float temporal_strength = 0.70f;
@@ -106,14 +109,24 @@ public:
     bool is_device_removed() const noexcept;
 
     // Creates ultra-low-latency DXGI 1.6 FLIP_DISCARD waitable swapchain for overlay_hwnd.
+    // Supports SDR (BGRA8), HDR10 (R10G10B10A2_UNORM + G2084_NONE_P2020), and scRGB (FP16 + G10_NONE_P709)!
     // vblank_paced=true uses Present(1, 0) (FIFO=2) to eliminate DWM mailbox drops on layered overlays;
     // vblank_paced=false uses Present(0, ALLOW_TEARING) for uncapped throughput benchmarks.
     void create_swap_chain(HWND overlay_hwnd,
                            UINT disp_w,
                            UINT disp_h,
                            bool allow_tearing,
-                           bool vblank_paced = true);
+                           bool vblank_paced = true,
+                           HdrOutputMode hdr_mode = HdrOutputMode::Sdr,
+                           const DisplayHdrInfo* disp_hdr = nullptr);
     void release_swap_chain() noexcept;
+
+    // Configures whether incoming WGC/source frames are FP16 linear scRGB (triggers HDR PQ Pack CS!).
+    void set_hdr_capture_active(bool active) noexcept { hdr_capture_active_ = active; }
+    bool hdr_capture_active() const noexcept { return hdr_capture_active_; }
+    HdrOutputMode active_hdr_mode() const noexcept { return active_hdr_mode_; }
+    float sdr_white_nits() const noexcept { return sdr_white_nits_; }
+    bool hdr_colorspace_set() const noexcept { return hdr_colorspace_set_; }
 
     // Ensures GPU pack/staging/unpack/history buffers match current client & NPU geometry.
     void ensure_frame_resources(UINT client_w,
@@ -198,6 +211,7 @@ public:
 
     ID3D11Device* device() const noexcept { return device_.Get(); }
     ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
+    IDXGIFactory6* factory() const noexcept { return factory_.Get(); }
     ViewportRect viewport_rect() const noexcept { return viewport_rect_; }
     UINT display_width() const noexcept { return disp_w_; }
     UINT display_height() const noexcept { return disp_h_; }
@@ -256,7 +270,7 @@ private:
                                const HudMetrics& hud_metrics,
                                const PiggybackAcquireFn& try_piggyback,
                                const std::filesystem::path& capture_bmp_path);
-    void capture_backbuffer_bmp(const std::filesystem::path& capture_bmp_path);
+    void capture_backbuffer_image(const std::filesystem::path& capture_path);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -270,6 +284,12 @@ private:
     bool tearing_supported_ = false;
     bool vblank_paced_ = true;
     bool allow_tearing_ = true;
+    HdrOutputMode active_hdr_mode_ = HdrOutputMode::Sdr;
+    bool hdr_capture_active_ = false;
+    bool hdr_colorspace_set_ = false;
+    float sdr_white_nits_ = 240.0f;
+    DXGI_FORMAT lr_tex_format_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT spatial_tex_format_ = DXGI_FORMAT_UNKNOWN;
     bool map_on_default_buffers_ = false;
     bool uma_input_active_ = false;
     bool uma_output_active_ = false;
@@ -280,10 +300,14 @@ private:
     // Compiled specialized shaders, blend states & constant buffers
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_pack_2d_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_pack_1d_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_pack_2d_hdr_pq_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_pack_1d_hdr_pq_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_fullscreen_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_spatial_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_ssaa_fast_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_1to1_fast_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_ssaa_fast_scrgb_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_1to1_fast_scrgb_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_fast_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_npu_temporal_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_present_;

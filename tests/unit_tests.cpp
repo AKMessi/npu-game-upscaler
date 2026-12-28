@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "d3d_pipeline.hpp"
 #include "graph_cache.hpp"
+#include "hdr_display.hpp"
 #include "input_mapper.hpp"
 #include "npu_runner.hpp"
 #include "overlay_window.hpp"
@@ -72,6 +73,142 @@ void test_config_and_hotkeys() {
     EXPECT(next_preset(UpscalePreset::GpuBicubic) == UpscalePreset::NpuSharp);
     EXPECT(preset_uses_npu(UpscalePreset::NpuSharp));
     EXPECT(!preset_uses_npu(UpscalePreset::GpuSgsr));
+
+    // v1.1.0: Per-game profiles, auto-preset, HDR/HUD modes, and new hotkeys
+    auto tmp2 = std::filesystem::temp_directory_path() / "npu_play_test_profiles.toml";
+    {
+        std::ofstream ofs(tmp2);
+        ofs << "[general]\n"
+            << "default_preset = \"auto\"\n"
+            << "hdr_mode = \"scrgb\"\n"
+            << "hud_mode = \"compact\"\n"
+            << "auto_rescale_on_return = false\n"
+            << "tray_enabled = false\n"
+            << "[hotkeys]\n"
+            << "toggle_hdr = \"Ctrl+Alt+F8\"\n"
+            << "screenshot = \"Ctrl+Alt+F12\"\n"
+            << "[profile.madmax]\n"
+            << "match = \"madmax.exe, Mad Max\"\n"
+            << "preset = \"npu-quality\"\n"
+            << "hdr_mode = \"hdr10\"\n"
+            << "rcas_sharpness = 0.40\n"
+            << "auto_scale = true\n"
+            << "auto_scale_delay_ms = 900\n"
+            << "[profile.anime]\n"
+            << "match = \"genshinimpact.exe\"\n"
+            << "preset = \"npu-anime\"\n";
+    }
+    AppConfig pcfg = load_config(tmp2);
+    std::filesystem::remove(tmp2, ec);
+
+    EXPECT(pcfg.auto_preset == true);
+    EXPECT(pcfg.hdr_mode == HdrMode::ScRgb);
+    EXPECT(pcfg.hud_mode == HudMode::Compact);
+    EXPECT(pcfg.show_hud == true);
+    EXPECT(pcfg.auto_rescale_on_return == false);
+    EXPECT(pcfg.tray_enabled == false);
+    EXPECT(pcfg.hk_toggle_hdr.vk == VK_F8);
+    EXPECT(pcfg.hk_screenshot.vk == VK_F12);
+    EXPECT(pcfg.profiles.size() == 2);
+
+    const GameProfile* m1 = match_game_profile(pcfg, "MadMax.exe", "Some Title");
+    EXPECT(m1 != nullptr && m1->name == "madmax");
+    EXPECT(m1->preset.has_value() && *m1->preset == UpscalePreset::NpuQuality);
+    EXPECT(m1->hdr_mode.has_value() && *m1->hdr_mode == HdrMode::Hdr10);
+    EXPECT(m1->auto_scale.value_or(false) == true);
+    EXPECT(m1->auto_scale_delay_ms == 900);
+
+    const GameProfile* m2 = match_game_profile(pcfg, "other.exe", "Mad Max (DX11)");
+    EXPECT(m2 != nullptr && m2->name == "madmax");
+    EXPECT(match_game_profile(pcfg, "notepad.exe", "Untitled") == nullptr);
+
+    // Smart Auto-Preset resolution/refresh-rate/power policy
+    EXPECT(choose_auto_preset(1280, 720, 60, false) == UpscalePreset::NpuQuality);
+    EXPECT(choose_auto_preset(1280, 720, 120, false) == UpscalePreset::NpuQuality);
+    EXPECT(choose_auto_preset(1600, 900, 120, false) == UpscalePreset::NpuSharp);
+    EXPECT(choose_auto_preset(1600, 900, 60, true) == UpscalePreset::NpuSharp);
+    EXPECT(next_hdr_mode(HdrMode::Auto) == HdrMode::Hdr10);
+    EXPECT(next_hdr_mode(HdrMode::Off) == HdrMode::Auto);
+    EXPECT(next_hud_mode(HudMode::Full) == HudMode::Compact);
+    EXPECT(next_hud_mode(HudMode::Off) == HudMode::Full);
+}
+
+void test_hdr_pq_math_and_swapchains() {
+    // 1. Exact ST.2084 PQ & Rec.709 <-> Rec.2020 round-trip across 10..4000 nits!
+    float test_nits[] = {10.0f, 80.0f, 240.0f, 1000.0f, 4000.0f};
+    for (float nits : test_nits) {
+        float sc = nits / 80.0f;
+        Rgb3f in{sc, sc * 0.75f, sc * 0.40f};
+        Rgb3f pq = scrgb_to_pq_rec2020(in);
+        EXPECT(pq.r > 0.0f && pq.r <= 1.0f);
+        Rgb3f rt = pq_rec2020_to_scrgb(pq);
+        EXPECT(std::abs(rt.r - in.r) / (std::max)(in.r, 1e-3f) < 0.002f);
+        EXPECT(std::abs(rt.g - in.g) / (std::max)(in.g, 1e-3f) < 0.002f);
+        EXPECT(std::abs(rt.b - in.b) / (std::max)(in.b, 1e-3f) < 0.002f);
+    }
+
+    // 2. Wide-gamut Rec.2020 color (negative Rec.709 scRGB components stay positive in Rec.2020!)
+    Rgb3f wide_crimson{2.8f, -0.35f, -0.15f};
+    Rgb3f r20 = rec709_to_rec2020(wide_crimson);
+    EXPECT(r20.r > 0.0f && r20.g >= -0.2f);
+    Rgb3f wide_pq = scrgb_to_pq_rec2020(wide_crimson);
+    EXPECT(wide_pq.r > 0.35f && wide_pq.r < 0.65f);
+
+    // 3. IEEE 754 binary16 -> float32 helper
+    EXPECT(std::abs(fp16_to_float(0x0000u) - 0.0f) < 1e-6f);
+    EXPECT(std::abs(fp16_to_float(0x3C00u) - 1.0f) < 1e-6f);
+    EXPECT(std::abs(fp16_to_float(0xB800u) - (-0.5f)) < 1e-6f);
+    EXPECT(std::abs(fp16_to_float(0x4A40u) - 12.5f) < 1e-4f);
+
+    // 4. Display HDR capability query & metadata builder
+    D3DPipeline pipe;
+    pipe.initialize_device();
+    DisplayHdrInfo d = query_display_hdr_info(pipe.factory(), nullptr);
+    EXPECT(d.width > 0 && d.height > 0 && d.refresh_hz >= 24);
+    EXPECT(d.sdr_white_nits >= 80.0f && d.sdr_white_nits <= 480.0f);
+    auto meta = build_hdr10_metadata(d);
+    EXPECT(meta.MaxMasteringLuminance >= 100000u);
+
+    DisplayHdrInfo fake_hdr = d;
+    fake_hdr.hdr_active = true;
+    EXPECT(resolve_hdr_output_mode(HdrMode::Auto, fake_hdr) == HdrOutputMode::Hdr10);
+    EXPECT(resolve_hdr_output_mode(HdrMode::Off, fake_hdr) == HdrOutputMode::Sdr);
+    fake_hdr.hdr_active = false;
+    EXPECT(resolve_hdr_output_mode(HdrMode::Auto, fake_hdr) == HdrOutputMode::Sdr);
+    EXPECT(resolve_hdr_output_mode(HdrMode::ScRgb, fake_hdr) == HdrOutputMode::ScRgb);
+
+    // 5. Real hardware HDR10 + scRGB swapchain creation + WIC PNG screenshot export!
+    OverlayWindow ov;
+    ov.create_for_monitor_of(nullptr, /*visible=*/false, /*exclude_from_capture=*/true);
+    pipe.create_swap_chain(ov.hwnd(), 320, 180, false, true, HdrOutputMode::Hdr10, &d);
+    EXPECT(pipe.active_hdr_mode() == HdrOutputMode::Hdr10 || pipe.active_hdr_mode() == HdrOutputMode::Sdr);
+
+    // Export a synthetic R16G16B16A16_FLOAT HDR texture via WIC PNG to verify tone-mapping + codec!
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 64;
+    td.Height = 32;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<uint16_t> fp16_px(64 * 32 * 4, 0x4A40u);  // 12.5 scRGB = 1000 nits!
+    D3D11_SUBRESOURCE_DATA init{fp16_px.data(), 64 * 8, 0};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> hdr_tex;
+    EXPECT(SUCCEEDED(pipe.device()->CreateTexture2D(&td, &init, &hdr_tex)));
+    auto png_out = std::filesystem::temp_directory_path() / "npu_play_test_hdr.png";
+    EXPECT(save_texture_image(pipe.device(), pipe.context(), hdr_tex.Get(), HdrOutputMode::ScRgb,
+                              240.0f, png_out));
+    std::error_code ec;
+    EXPECT(std::filesystem::is_regular_file(png_out, ec) &&
+           std::filesystem::file_size(png_out, ec) > 64);
+    std::filesystem::remove(png_out, ec);
+
+    pipe.create_swap_chain(ov.hwnd(), 320, 180, false, true, HdrOutputMode::ScRgb, &d);
+    EXPECT(pipe.active_hdr_mode() == HdrOutputMode::ScRgb || pipe.active_hdr_mode() == HdrOutputMode::Sdr);
+    pipe.release_swap_chain();
+    ov.destroy();
 }
 
 void test_viewport_and_ssaa_geometry() {
@@ -248,6 +385,7 @@ int main() {
         test_cursor_coordinate_mapping();
         test_sha256_and_percentiles();
         test_d3d11_shader_compilation();
+        test_hdr_pq_math_and_swapchains();
         test_overlay_wda_and_hotkeys();
         test_native_onnx_specialization_and_npu_proof();
     } catch (const std::exception& ex) {

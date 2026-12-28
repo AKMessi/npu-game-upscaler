@@ -235,6 +235,8 @@ void HotkeyManager::register_from_config(const AppConfig& cfg) {
     register_one(HotkeyAction::ToggleHud, cfg.hk_toggle_hud);
     register_one(HotkeyAction::SplitLeft, cfg.hk_split_left);
     register_one(HotkeyAction::SplitRight, cfg.hk_split_right);
+    register_one(HotkeyAction::ToggleHdr, cfg.hk_toggle_hdr);
+    register_one(HotkeyAction::Screenshot, cfg.hk_screenshot);
     HotkeyBinding esc_emergency{MOD_CONTROL | MOD_ALT, VK_ESCAPE, "Ctrl+Alt+Esc"};
     register_one(HotkeyAction::EmergencyStop, esc_emergency);
 }
@@ -255,7 +257,7 @@ void HotkeyManager::poll(const std::function<void(HotkeyAction)>& on_action) {
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_HOTKEY) {
             int id = static_cast<int>(msg.wParam);
-            if (id >= 1 && id <= 10 && on_action) {
+            if (id >= 1 && id <= 12 && on_action) {
                 on_action(static_cast<HotkeyAction>(id));
             }
             continue;

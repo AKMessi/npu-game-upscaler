@@ -16,6 +16,7 @@ endif()
 
 set(NPU_PLAY_CORE_SOURCES
     src/config.cpp
+    src/hdr_display.cpp
     src/winml_qnn.cpp
     src/graph_cache.cpp
     src/npu_runner.cpp
@@ -25,6 +26,7 @@ set(NPU_PLAY_CORE_SOURCES
     src/overlay_window.cpp
     src/input_mapper.cpp
     src/hud_d2d.cpp
+    src/tray_icon.cpp
     src/bench_harness.cpp
     src/doctor.cpp
 )
@@ -50,6 +52,8 @@ target_link_libraries(npu_play_core PUBLIC
     gdi32
     ole32
     shlwapi
+    shell32
+    windowscodecs
     winmm
 )
 

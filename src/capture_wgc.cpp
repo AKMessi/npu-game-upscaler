@@ -67,6 +67,7 @@ struct WgcCapture::Impl {
     wgc::Direct3D11CaptureFramePool frame_pool{nullptr};
     wgc::GraphicsCaptureSession session{nullptr};
     winrt::Windows::Graphics::SizeInt32 pool_size{0, 0};
+    wgd::DirectXPixelFormat pixel_format = wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
     winrt::event_token frame_arrived_token{};
     winrt::event_token closed_token{};
@@ -91,7 +92,7 @@ WgcCapture::~WgcCapture() {
     }
 }
 
-void WgcCapture::start(HWND target_hwnd, ID3D11Device* d3d_device) {
+void WgcCapture::start(HWND target_hwnd, ID3D11Device* d3d_device, bool hdr_fp16) {
     stop();
     if (!target_hwnd || !IsWindow(target_hwnd)) {
         throw std::runtime_error("WgcCapture::start called with invalid HWND");
@@ -101,6 +102,7 @@ void WgcCapture::start(HWND target_hwnd, ID3D11Device* d3d_device) {
     }
 
     target_closed_.store(false, std::memory_order_release);
+    hdr_fp16_.store(false, std::memory_order_release);
     const char* stage = "create_winrt_d3d_device";
     try {
         impl_->winrt_device = create_winrt_d3d_device(d3d_device);
@@ -127,8 +129,24 @@ void WgcCapture::start(HWND target_hwnd, ID3D11Device* d3d_device) {
 
         stage = "CreateFreeThreaded";
         // 3-buffer WGC pool prevents DWM capture starvation under heavy 99.9% AAA 3D game load!
-        impl_->frame_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            impl_->winrt_device, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, impl_->pool_size);
+        if (hdr_fp16) {
+            try {
+                impl_->pixel_format = wgd::DirectXPixelFormat::R16G16B16A16Float;
+                impl_->frame_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    impl_->winrt_device, impl_->pixel_format, 3, impl_->pool_size);
+                hdr_fp16_.store(true, std::memory_order_release);
+            } catch (...) {
+                // Safe fallback if driver/OS rejects FP16 WGC capture
+                impl_->pixel_format = wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+                impl_->frame_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    impl_->winrt_device, impl_->pixel_format, 3, impl_->pool_size);
+                hdr_fp16_.store(false, std::memory_order_release);
+            }
+        } else {
+            impl_->pixel_format = wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+            impl_->frame_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                impl_->winrt_device, impl_->pixel_format, 3, impl_->pool_size);
+        }
 
         stage = "CreateCaptureSession";
         impl_->session = impl_->frame_pool.CreateCaptureSession(impl_->item);
@@ -155,7 +173,6 @@ void WgcCapture::start(HWND target_hwnd, ID3D11Device* d3d_device) {
 
     impl_->frame_arrived_token = impl_->frame_pool.FrameArrived(
         [this](const wgc::Direct3D11CaptureFramePool& sender, auto&&) {
-            // Never let a transient WinRT error escape the callback thread and std::terminate!
             try {
                 // Strict Drop-to-Latest policy: drain all ready frames and keep ONLY the newest one!
                 wgc::Direct3D11CaptureFrame newest{nullptr};
@@ -194,6 +211,7 @@ void WgcCapture::start(HWND target_hwnd, ID3D11Device* d3d_device) {
 
 void WgcCapture::stop() noexcept {
     running_.store(false, std::memory_order_release);
+    hdr_fp16_.store(false, std::memory_order_release);
     if (!impl_) return;
 
     try {
@@ -284,9 +302,7 @@ bool WgcCapture::try_acquire_latest_frame(CapturedFrame& out_frame) {
     if (resized && content_size.Width > 0 && content_size.Height > 0 && impl_->frame_pool) {
         try {
             impl_->pool_size = content_size;
-            impl_->frame_pool.Recreate(impl_->winrt_device,
-                                       wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3,
-                                       impl_->pool_size);
+            impl_->frame_pool.Recreate(impl_->winrt_device, impl_->pixel_format, 3, impl_->pool_size);
         } catch (...) {
         }
     }
@@ -303,6 +319,7 @@ bool WgcCapture::try_acquire_latest_frame(CapturedFrame& out_frame) {
     out_frame.height = (content_size.Height > 0)
                            ? (std::min)(static_cast<UINT>(content_size.Height), desc.Height)
                            : desc.Height;
+    out_frame.format = desc.Format;
     out_frame.timestamp_qpc = qpc;
     out_frame.sequence = seq;
     out_frame.dropped_since_last = dropped;

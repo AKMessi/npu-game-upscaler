@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "hdr_display.hpp"
 #include "telemetry_pdh.hpp"
 
 #include <cstdint>
@@ -24,6 +25,7 @@ struct BenchOptions {
     bool test_cursor = false;
     bool gpu_stress = false;
     bool vblank_paced = false;
+    HdrMode hdr_mode = HdrMode::Off;
     std::filesystem::path save_frame_bmp;
     bool verbose = false;
 };
@@ -57,6 +59,8 @@ struct BenchReport {
     bool uma_output = false;
     bool async_overlapped = false;
     bool vblank_paced = false;
+    HdrOutputMode hdr_output_mode = HdrOutputMode::Sdr;
+    bool hdr_capture_fp16 = false;
     LatencyPercentiles present_interval_ms;
     int skipped_frames = 0;
     double stress_game_baseline_fps = 0.0;

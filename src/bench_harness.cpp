@@ -41,7 +41,7 @@ constexpr const char* kSynthGameHlsl = R"(
 cbuffer AnimCB : register(b0) {
     float2 res;
     float timeSec;
-    float pad0;
+    float hdrMode;
 };
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vid : SV_VertexID) {
@@ -64,8 +64,33 @@ float4 PSMain(VSOut i) : SV_Target {
     float2 rq = float2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
     float grid = step(0.86, frac(rq.x * 22.0)) + step(0.86, frac(rq.y * 22.0));
     float ring = smoothstep(0.32, 0.315, length(q)) - smoothstep(0.14, 0.135, length(q));
-    col = lerp(col, float3(0.92, 0.74, 0.25), saturate(grid) * ring);
 
+    if (hdrMode > 0.5) {
+        // True linear scRGB HDR scene (1.0 = 80 nits):
+        //   - Deep 2-32 nit OLED sky gradient
+        //   - 1000-nit (12.5 scRGB) golden specular ring + 500-nit (6.25) neon core
+        //   - Wide-gamut Rec.2020 crimson badge (negative scRGB green/blue!)
+        col = lerp(float3(0.02, 0.04, 0.10), float3(0.15, 0.28, 0.42), uv.y);
+        col = lerp(col, float3(12.5, 9.2, 2.2), saturate(grid) * ring);
+        float diag = sin((rq.x + rq.y) * 140.0);
+        if (length(q) < 0.13) {
+            col = (diag > 0.0) ? float3(0.5, 6.25, 5.4) : float3(0.02, 0.04, 0.07);
+        }
+        if (p.x >= 24.0 && p.x <= 120.0 && p.y >= 64.0 && p.y <= 116.0) {
+            col = float3(2.8, -0.35, -0.15);
+        }
+        float2 dc = abs(p - res * 0.5);
+        if ((dc.x < 1.0 && dc.y < 14.0 && dc.y > 3.0) || (dc.y < 1.0 && dc.x < 14.0 && dc.x > 3.0)) {
+            col = float3(3.0, 3.0, 3.0);
+        }
+        if (p.x >= 20.0 && p.x <= 220.0 && p.y >= res.y - 42.0 && p.y <= res.y - 18.0) {
+            bool border = (p.x < 22.0 || p.x > 218.0 || p.y < res.y - 40.0 || p.y > res.y - 20.0);
+            col = border ? float3(2.6, 2.8, 3.0) : ((p.x < 165.0) ? float3(0.25, 2.2, 0.85) : float3(0.08, 0.10, 0.14));
+        }
+        return float4(col, 1.0);
+    }
+
+    col = lerp(col, float3(0.92, 0.74, 0.25), saturate(grid) * ring);
     float diag = sin((rq.x + rq.y) * 140.0);
     if (length(q) < 0.13) {
         col = (diag > 0.0) ? float3(0.10, 0.90, 0.78) : float3(0.06, 0.10, 0.15);
@@ -86,12 +111,13 @@ float4 PSMain(VSOut i) : SV_Target {
 struct alignas(16) SynthCB {
     float res[2];
     float time_sec;
-    float pad0;
+    float hdr_mode;
 };
 
 class SyntheticGameWindow {
 public:
-    SyntheticGameWindow(UINT w, UINT h) : width_(w), height_(h) {}
+    SyntheticGameWindow(UINT w, UINT h, bool hdr_fp16 = false)
+        : width_(w), height_(h), hdr_fp16_(hdr_fp16) {}
     ~SyntheticGameWindow() { stop(); }
 
     void start() {
@@ -187,10 +213,12 @@ private:
                 throw std::runtime_error("D3D11CreateDevice failed for synthetic game");
             }
 
+            DXGI_FORMAT game_fmt =
+                hdr_fp16_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
             DXGI_SWAP_CHAIN_DESC1 scd{};
             scd.Width = width_;
             scd.Height = height_;
-            scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            scd.Format = game_fmt;
             scd.SampleDesc.Count = 1;
             scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             scd.BufferCount = 2;
@@ -201,20 +229,31 @@ private:
             if (FAILED(fac->CreateSwapChainForHwnd(dev.Get(), h, &scd, nullptr, nullptr, &sc))) {
                 throw std::runtime_error("CreateSwapChainForHwnd failed for synthetic game");
             }
+            if (hdr_fp16_) {
+                Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3;
+                if (SUCCEEDED(sc.As(&sc3)) && sc3) {
+                    UINT sup = 0;
+                    if (SUCCEEDED(sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                                                              &sup)) &&
+                        (sup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0) {
+                        sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+                    }
+                }
+            }
 
             Microsoft::WRL::ComPtr<ID3D11Texture2D> bb;
             sc->GetBuffer(0, IID_PPV_ARGS(&bb));
             Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
             dev->CreateRenderTargetView(bb.Get(), nullptr, &rtv);
 
-            // Also mirror each frame to a shared B8G8R8A8_UNORM GPU texture for cross-device
+            // Also mirror each frame to a shared GPU texture for cross-device
             // capture fallback when benchmarking on a non-active/headless Windows desktop.
             D3D11_TEXTURE2D_DESC shd{};
             shd.Width = width_;
             shd.Height = height_;
             shd.MipLevels = 1;
             shd.ArraySize = 1;
-            shd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            shd.Format = game_fmt;
             shd.SampleDesc.Count = 1;
             shd.Usage = D3D11_USAGE_DEFAULT;
             shd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -265,6 +304,7 @@ private:
                     data.res[1] = static_cast<float>(height_);
                     data.time_sec = static_cast<float>(
                         std::chrono::duration<double>(Clock::now() - t0).count());
+                    data.hdr_mode = hdr_fp16_ ? 1.0f : 0.0f;
                     std::memcpy(m.pData, &data, sizeof(data));
                     ctx->Unmap(cb.Get(), 0);
                 }
@@ -311,6 +351,7 @@ private:
 
     UINT width_ = 960;
     UINT height_ = 540;
+    bool hdr_fp16_ = false;
     HANDLE ready_event_ = nullptr;
     HANDLE frame_event_ = nullptr;
     HANDLE req_event_ = nullptr;
@@ -523,24 +564,29 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
         }
     }
 
-    // 1. Launch live animated D3D11 synthetic game window at requested resolution
-    SyntheticGameWindow game(opts.width, opts.height);
+    // 1. Initialize D3D11 pipeline first so we can query DXGI 1.6 HDR display capabilities
+    D3DPipeline pipe;
+    pipe.initialize_device();
+    DisplayHdrInfo disp_hdr = query_display_hdr_info(pipe.factory(), nullptr);
+    HdrOutputMode requested_hdr = resolve_hdr_output_mode(opts.hdr_mode, disp_hdr);
+    bool want_hdr_fp16 = (requested_hdr != HdrOutputMode::Sdr);
+
+    // 2. Launch live animated D3D11 synthetic game window (BGRA8 SDR or R16G16B16A16_FLOAT HDR scRGB!)
+    SyntheticGameWindow game(opts.width, opts.height, want_hdr_fp16);
     game.start();
     HWND game_hwnd = game.hwnd();
 
-    // 2. Create real borderless topmost click-through overlay
+    // 3. Create real borderless topmost click-through overlay + FLIP_DISCARD waitable swapchain
     OverlayWindow overlay;
     overlay.create_for_monitor_of(game_hwnd, /*visible=*/true,
                                   /*exclude_from_capture=*/!cfg.allow_screen_capture);
     report.disp_w = overlay.width();
     report.disp_h = overlay.height();
 
-    // 3. Initialize D3D11 pipeline + FLIP_DISCARD waitable swapchain
-    D3DPipeline pipe;
-    pipe.initialize_device();
     pipe.create_swap_chain(overlay.hwnd(), overlay.width(), overlay.height(), cfg.allow_tearing,
-                           opts.vblank_paced);
+                           opts.vblank_paced, requested_hdr, &disp_hdr);
     report.vblank_paced = pipe.vblank_paced();
+    report.hdr_output_mode = pipe.active_hdr_mode();
 
     // 4. Initialize Hexagon NPU runner (if NPU preset) with strict zero CPU fallback proof
     std::unique_ptr<OrtQnnUpscaler> npu_runner;
@@ -584,20 +630,18 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
     report.npu_out_w = npu_out_w;
     report.npu_out_h = npu_out_h;
 
-    pipe.ensure_frame_resources(opts.width, opts.height, npu_in_w, npu_in_h, npu_out_w, npu_out_h,
-                                cfg.fit_mode);
-    report.uma_input = pipe.uma_input_active();
-    report.uma_output = pipe.uma_output_active();
-
-    // 5. Start real WGC capture; fall back cleanly to Cross-Device Shared D3D11 Surface ONLY when
-    //    running in a non-active/headless Windows desktop where WGC returns 0x8007139F.
+    // 5. Start real WGC capture (BGRA8 or R16G16B16A16_FLOAT HDR); fall back cleanly to Shared Surface if headless
     WgcCapture capture;
     bool using_wgc = false;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_game_tex;
+    bool capture_fp16 = false;
     try {
-        capture.start(game_hwnd, pipe.device());
+        capture.start(game_hwnd, pipe.device(), want_hdr_fp16 && pipe.active_hdr_mode() != HdrOutputMode::Sdr);
         using_wgc = true;
-        report.capture_backend = "WGC (Direct3D11CaptureFramePool::CreateFreeThreaded)";
+        capture_fp16 = capture.is_hdr_fp16();
+        report.capture_backend = capture_fp16
+                                     ? "WGC (CreateFreeThreaded, R16G16B16A16_FLOAT HDR scRGB)"
+                                     : "WGC (CreateFreeThreaded, B8G8R8A8_UNORM SDR)";
     } catch (const std::exception& ex) {
         std::string msg = ex.what();
         if (msg.find("0x8007139F") != std::string::npos && game.shared_texture_handle()) {
@@ -606,12 +650,22 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
             if (FAILED(hr) || !shared_game_tex) {
                 throw;
             }
+            capture_fp16 = want_hdr_fp16 && (pipe.active_hdr_mode() != HdrOutputMode::Sdr);
             report.capture_backend =
-                "Cross-Device Shared D3D11 BGRA8 (non-active desktop; WGC requires Default desktop)";
+                capture_fp16
+                    ? "Cross-Device Shared D3D11 R16G16B16A16_FLOAT HDR (non-active desktop)"
+                    : "Cross-Device Shared D3D11 BGRA8 (non-active desktop; WGC requires Default desktop)";
         } else {
             throw;
         }
     }
+
+    pipe.set_hdr_capture_active(capture_fp16);
+    report.hdr_capture_fp16 = capture_fp16;
+    pipe.ensure_frame_resources(opts.width, opts.height, npu_in_w, npu_in_h, npu_out_w, npu_out_h,
+                                cfg.fit_mode);
+    report.uma_input = pipe.uma_input_active();
+    report.uma_output = pipe.uma_output_active();
 
     VisualState vstate{};
     vstate.preset = opts.preset;
@@ -658,6 +712,8 @@ BenchReport run_end_to_end_benchmark(const AppConfig& cfg, const BenchOptions& o
     hud.temporal_enabled = vstate.temporal_enabled;
     hud.split_compare = vstate.split_compare;
     hud.split_position = vstate.split_position;
+    hud.hud_mode = opts.show_hud ? HudMode::Full : HudMode::Off;
+    hud.hdr_output_mode = pipe.active_hdr_mode();
     hud.src_w = opts.width;
     hud.src_h = opts.height;
     hud.npu_w = npu_out_w;
@@ -938,7 +994,9 @@ void print_bench_report(const BenchReport& r) {
         std::cout << " -> NPU(" << r.npu_in_w << "x" << r.npu_in_h << " -> " << r.npu_out_w << "x"
                   << r.npu_out_h << ")";
     }
-    std::cout << " -> Display(" << r.disp_w << "x" << r.disp_h << ")\n";
+    std::cout << " -> Display(" << r.disp_w << "x" << r.disp_h << ")\n"
+              << " Color Pipeline  : " << hdr_output_label(r.hdr_output_mode)
+              << (r.hdr_capture_fp16 ? " [FP16 scRGB -> PQ ST.2084 NPU]" : " [BGRA8 SDR]") << "\n";
     if (r.qnn_kernels > 0) {
         std::cout << " Strict NPU Proof: PASS (QNNExecutionProvider=" << r.qnn_kernels
                   << ", CPU fallback DISABLED, cache=" << (r.context_cache_hit ? "HIT" : "MISS")

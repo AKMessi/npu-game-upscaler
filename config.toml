@@ -2,10 +2,17 @@
 # Edit values below or override via CLI flags.
 
 [general]
-# Default upscaling preset: npu-sharp | npu-quality | npu-anime | gpu-sgsr | gpu-bicubic
+# Default upscaling preset: auto | npu-sharp | npu-quality | npu-anime | gpu-sgsr | gpu-bicubic
+# "auto" picks npu-quality (deep 6-layer INT8) at <=720p/800p@60Hz and npu-sharp at >=900p/120Hz/battery!
 default_preset = "npu-sharp"
 # QNN HTP performance mode: burst | sustained_high_performance | default
 htp_performance_mode = "burst"
+# Native End-to-End HDR Pipeline (FP16 WGC -> PQ ST.2084 Hexagon NPU -> HDR10 / scRGB):
+#   auto  = automatically uses HDR10 when Windows HDR is active on the game's monitor, SDR otherwise!
+#   hdr10 = force R16G16B16A16_FLOAT WGC -> PQ Rec.2020 NPU -> R10G10B10A2_UNORM (G2084_NONE_P2020)
+#   scrgb = force R16G16B16A16_FLOAT WGC -> PQ Rec.2020 NPU -> R16G16B16A16_FLOAT (G10_NONE_P709)
+#   off   = force SDR B8G8R8A8_UNORM pipeline
+hdr_mode = "auto"
 # VBlank-paced Present(1, 0) for DWM-composited overlays (recommended ON!).
 # Eliminates ~11 FPS DWM mailbox frame discards & 50-83ms stutters on 60 Hz non-MPO displays.
 # Set false (or pass --mailbox) only for uncapped benchmark / raw mailbox testing.
@@ -15,14 +22,22 @@ allow_tearing = true
 # Allow screen recorders (Adreno Recorder, OBS, Game Bar) to capture the fullscreen upscaled overlay
 # (Safe with per-window WGC CreateForWindow; set false to re-enable WDA_EXCLUDEFROMCAPTURE)
 allow_screen_capture = true
+# Seamlessly re-attach scaling when you Alt-Tab back into a game that was auto-unscaled on focus loss
+# (Pressing Ctrl+Alt+S to manually stop always disables auto-rescale until you scale again.)
+auto_rescale_on_return = true
+# Lightweight Win32 System Tray icon with quick-control right-click menu in live daemon mode
+tray_enabled = true
 # Auto-hide the scaled cursor after N seconds of no movement (prevents floating cursor during 3D gameplay; 0 = never)
 cursor_idle_hide_sec = 1.5
-# Show minimal live Telemetry HUD on start
+# Telemetry HUD mode: full | compact | off (cycle live with Ctrl+Alt+H)
+hud_mode = "full"
 show_hud = true
 # Model directory (defaults to searching %LOCALAPPDATA%\npu-sr\models and ./models)
 model_dir = ""
 # Persistent QNN context & specialized NHWC graph cache directory (empty = %LOCALAPPDATA%\npu-play\cache)
 cache_dir = ""
+# Live PNG screenshot output folder for Ctrl+Alt+P (empty = %USERPROFILE%\Pictures\npu-play)
+screenshot_dir = ""
 
 [visual]
 # AMD FidelityFX RCAS sharpness (0.00 to 1.00, step 0.05)
@@ -38,7 +53,7 @@ split_compare = false
 split_position = 0.50
 # Reference upscaler shown on the LEFT side during Split-Screen A/B Compare: gpu-bicubic | gpu-sgsr
 split_reference = "gpu-bicubic"
-# Triangular ±0.5/255 dithering to remove 8-bit dark banding
+# Triangular dithering (±0.5/255 in 8-bit SDR, ±0.5/1023 in 10-bit HDR10) to remove dark banding
 dither_enabled = true
 # Scaling fit mode: aspect | integer | fill
 fit_mode = "aspect"
@@ -46,7 +61,7 @@ fit_mode = "aspect"
 [models]
 # Presets map to ONNX model filenames (resolved in model_dir / %LOCALAPPDATA%\npu-sr\models)
 # npu_sharp   : 3-layer AIMET QAT INT8 (fastest 1.4-4.1 ms, ideal for 120 Hz / maximum responsiveness)
-# npu_quality : 6-layer AIMET QAT INT8 (2x deeper neural quality, 5x faster than FP16 -> 3.7-6.7 ms = 80-150+ FPS!)
+# npu_quality : 6-layer AIMET QAT INT8 (2x deeper neural quality, 3.5-6.2 ms = 80-250+ FPS!)
 npu_sharp = "quicksrnet-small-rgb-x2-int8.onnx"
 npu_sharp_balanced = "quicksrnet-medium-rgb-x2-int8.onnx"
 npu_quality = "quicksrnet-medium-rgb-x2-int8.onnx"
@@ -63,3 +78,25 @@ rcas_down = "Ctrl+Alt+Down"
 toggle_hud = "Ctrl+Alt+H"
 split_left = "Ctrl+Alt+Left"
 split_right = "Ctrl+Alt+Right"
+toggle_hdr = "Ctrl+Alt+D"
+screenshot = "Ctrl+Alt+P"
+
+# ------------------------------------------------------------------------------
+# Optional Per-Game Profiles (uncomment or add your own [profile.<name>] blocks!)
+# Matches process exe filename (e.g. "madmax.exe") or window title substring.
+# Set auto_scale = true on any profile to scale automatically when that game gets focus!
+# ------------------------------------------------------------------------------
+# [profile.madmax]
+# match = "madmax.exe, Mad Max"
+# preset = "npu-quality"
+# rcas_sharpness = 0.35
+# hdr_mode = "auto"
+# auto_scale = false
+# auto_scale_delay_ms = 1200
+#
+# [profile.anime]
+# match = "genshinimpact.exe, starrail.exe, wuthering"
+# preset = "npu-anime"
+# rcas_sharpness = 0.20
+# hdr_mode = "auto"
+# auto_scale = false
