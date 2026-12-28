@@ -5,7 +5,7 @@
 [![Build ARM64](https://github.com/AKMessi/npu-game-upscaler/actions/workflows/build-arm64.yml/badge.svg)](https://github.com/AKMessi/npu-game-upscaler/actions/workflows/build-arm64.yml)
 [![Release](https://img.shields.io/github/v/release/AKMessi/npu-game-upscaler)](https://github.com/AKMessi/npu-game-upscaler/releases)
 
-A native Windows 11 ARM64 C++20, ultra-low-latency, zero-DLL-injection real-time game upscaler that offloads neural super-resolution to the **45 TOPS Qualcomm Hexagon HTP v73 NPU** — leaving **`~94–95%` of Adreno GPU headroom free** for the game while working across **any windowed/borderless game** (DX9/10/11/12, Vulkan, OpenGL, emulators) with live hot-swappable NPU models and visual controls.
+A native Windows 11 ARM64 C++20, ultra-low-latency, zero-DLL-injection real-time game upscaler that offloads neural super-resolution to the **45 TOPS Qualcomm Hexagon HTP v73 NPU** — leaving **`~93–95%` of Adreno GPU headroom free** for the game while working across **any windowed/borderless game** (DX9/10/11/12, Vulkan, OpenGL, emulators) with **end-to-end native HDR10 (`G2084_NONE_P2020`) & scRGB (`FP16`) support** (something Windows Auto SR still cannot do on OLED ARM laptops!), per-game profiles, and live hot-swappable NPU models.
 
 ---
 
@@ -50,15 +50,18 @@ A native Windows 11 ARM64 C++20, ultra-low-latency, zero-DLL-injection real-time
 
 ## Key Architecture & Features
 
+- **Native End-to-End HDR10 & scRGB NPU Upscaling (Zero Extra GPU Cost!):** Automatically detects Windows HDR monitors (`IDXGIOutput6` + `DISPLAYCONFIG_SDR_WHITE_LEVEL`), captures linear `R16G16B16A16_FLOAT` scRGB via WGC, packs **Rec.709 → Rec.2020 → SMPTE ST.2084 (PQ)** with static spatial IGN sub-LSB dither into the 3-slot UMA zero-copy ring for the Hexagon NPU, and outputs either **10-bit HDR10 (`DXGI_FORMAT_R10G10B10A2_UNORM` + `G2084_NONE_P2020` + `SetHDRMetaData`)** at the exact same **`~1.02 ms`** Adreno GPU cost as SDR (`264.3 FPS` ceiling!) or **linear scRGB (`R16G16B16A16_FLOAT` + `G10_NONE_P709`)**. HUD, OSD toasts, split badges, and virtual cursor automatically tone-match Windows' SDR paper-white slider so OLED displays stay crisp without glare. Cycle live with **`Ctrl+Alt+D`** or `--hdr auto|hdr10|scrgb|off`.
 - **100% Anti-Cheat Safe & Recordable:** Pure external per-window Windows Graphics Capture (`CreateForWindow`) + DXGI `FLIP_DISCARD` overlay. Recordable out of the box by Adreno Recorder, OBS, and Game Bar (`allow_screen_capture = true`, toggleable via `--exclude-capture` for `WDA_EXCLUDEFROMCAPTURE`). Zero DLL injection or DirectX/Vulkan hooking.
-- **Snapdragon X UMA Zero-Copy, Adreno TBDR `DiscardView`, & True 3-Slot Async GPU || NPU Pipeline (`0.72–0.77 ms` GPU):** Detects `D3D11_FEATURE_D3D11_OPTIONS1::MapOnDefaultBuffers` on Adreno X1-45 to overlap Adreno GPU Pack CS (`pack_rgb8.hlsl`, `0.05–0.12 ms`), a **Dedicated Hexagon NPU Worker Thread** (3-slot pre-bound ORT `IoBinding`), and **zero-branch viewport-only FP16 specialist shaders** (`PSNpuSsaaFast` / `PSNpu1To1Fast` / `PSNpuTemporal`) in parallel. Uses Adreno TBDR `ID3D11DeviceContext1::DiscardView` (skipping `9.2–18.4 MB` GMEM loads), hardware fast-clear for black letterbox bars, tiny hardware-blended `PSHudQuad` / `PSCursorQuad` overlays, fused 1-batch Pack+Present submission, and **3-buffer WGC capture** with immediate frame release — leaving **`94–95%` of Adreno GPU free for the game**.
+- **Per-Game Profiles, Smart Auto-Preset & Seamless Alt-Tab Auto-Rescale:** Configure `[profile.<name>]` sections in `config.toml` matching `.exe` names or window titles (custom preset, RCAS, HDR mode, temporal, or hands-free `auto_scale = true`). Use `--preset auto` to automatically pick `npu-quality` (Deep 6-layer INT8) at `≤720p` / `800p@60Hz` and `npu-sharp` at `≥900p` / `120 Hz` / battery. Returning from Alt-Tab automatically re-attaches scaling (`auto_rescale_on_return = true`).
+- **Snapdragon X UMA Zero-Copy, Adreno TBDR `DiscardView`, & True 3-Slot Async GPU || NPU Pipeline (`0.72–0.77 ms` GPU):** Detects `D3D11_FEATURE_D3D11_OPTIONS1::MapOnDefaultBuffers` on Adreno X1-45 to overlap Adreno GPU Pack CS (`pack_rgb8.hlsl`, `0.05–0.16 ms`), a **Dedicated Hexagon NPU Worker Thread** (3-slot pre-bound ORT `IoBinding`), and **zero-branch viewport-only FP16 specialist shaders** (`PSNpuSsaaFast` / `PSNpu1To1Fast` / `PSNpuSsaaFastScrgb` / `PSNpuTemporal`) in parallel. Uses Adreno TBDR `ID3D11DeviceContext1::DiscardView` (skipping `9.2–18.4 MB` GMEM loads), hardware fast-clear for black letterbox bars, tiny hardware-blended `PSHudQuad` / `PSCursorQuad` overlays, fused 1-batch Pack+Present submission, and **3-buffer WGC capture** with immediate frame release — leaving **`93–95%` of Adreno GPU free for the game**.
 - **VBlank-Paced `Present(1, 0)` FIFO & Tuned WDDM Scheduling (`HIGH / prio=4`):** Live overlays default to VBlank-paced `Present(1, 0)` (`BufferCount=3, MaxFrameLatency=2`) with semaphore-safe non-blocking `latency_waitable_` integrated into `MsgWaitForMultipleObjectsEx` and decoupled NPU completion harvesting — cutting `NPU-Quality` `≥50 ms` hitches by **38%** while eliminating CPU spin-wait burn and GPU TDR hangs (`DeviceLostError` auto-recovery + `%LOCALAPPDATA%\npu-play\npu-play.log`).
-- **Strict 100% Hexagon NPU Proof & Gaming HTP Tuning:** Enforces `session.disable_cpu_ep_fallback=1` bound explicitly to `QNNExecutionProvider` (`OrtHardwareDeviceType_NPU`, `backend_type=htp`, `htp_performance_mode=burst`, `qnn_context_priority=high`, `vtcm_mb=8`, `rpc_control_latency=10`, `htp_graph_finalization_optimization_mode=3`, ORT thread spinning disabled), verified on every load via ORT Chrome Trace profiling (`QNNExecutionProvider=1`).
+- **Strict 100% Hexagon NPU Proof & Cross-Driver 5-Tier QNN HTP Compatibility:** Enforces `session.disable_cpu_ep_fallback=1` bound explicitly to `QNNExecutionProvider` (`OrtHardwareDeviceType_NPU`, progressive `tuned → standard → compat → minimal → winml-default` fallback preventing `QNN_DEVICE_ERROR_INVALID_CONFIG` across Snapdragon drivers/SoCs), verified on every load via ORT Chrome Trace profiling (`QNNExecutionProvider=1`).
 - **Zero-Python Dynamic Resolution Specialization:** Built-in native C++20 ONNX protobuf rewriter dynamically specializes static NCHW models to resolution-adaptive NHWC `uint8`-IO graphs (`540p`, `720p`, `800p`, `900p`, `800×600`, etc.) with persistent SHA-256-keyed QNN context binary caching (`~500 ms` warm startup).
-- **Visual Quality Stack:**
-  - **5 Live Hot-Swappable Presets:** `npu-sharp` (Fast 3-layer AIMET QAT INT8), `npu-quality` (Deep 6-layer AIMET QAT INT8), `npu-anime` (Real-ESRGAN Compact v3), `gpu-sgsr` (12-tap Qualcomm SGSR v1), and `gpu-bicubic` (16-tap Catmull-Rom reference).
-  - **Free SSAA Anti-Aliasing with Ratio-Adaptive Anti-Moiré Filtering:** `720p → 1440p` or `900p → 1800p` on Hexagon NPU → zero-branch FP16 `PSNpuSsaaFast` (`0.64 ms` GPU) + true AMD FidelityFX RCAS with bright-edge anti-halo clamping + single-IGN triangular dither (`±0.5/255`).
-  - **Optional Anti-Shimmer Temporal Stabilizer (`Ctrl+Alt+T`)** & **Live Split-Screen A/B Compare (`Ctrl+Alt+C`)**.
+- **Live Gaming UX & Visual Quality Stack:**
+  - **5 Live Hot-Swappable Presets (+ `auto`):** `npu-sharp` (Fast 3-layer AIMET QAT INT8), `npu-quality` (Deep 6-layer AIMET QAT INT8), `npu-anime` (Real-ESRGAN Compact v3), `gpu-sgsr` (12-tap Qualcomm SGSR v1), and `gpu-bicubic` (16-tap Catmull-Rom reference).
+  - **Free SSAA Anti-Aliasing with Ratio-Adaptive Anti-Moiré Filtering:** `720p → 1440p` or `900p → 1800p` on Hexagon NPU → zero-branch FP16 `PSNpuSsaaFast` (`0.64–0.79 ms` GPU) + true AMD FidelityFX RCAS + bit-depth-adaptive single-IGN triangular dither (`±0.5/255` SDR, `±0.5/1023` HDR10).
+  - **Instant HDR-Aware PNG Screenshots (`Ctrl+Alt+P`), 3-State HUD (`Full / Compact / Off`), Zero-Cost OSD Toasts, & System Tray Quick Menu:** Capture upscaled SDR/HDR frames to PNG via Windows WIC (with hue-preserving luminance shoulder HDR tone-mapping), get crisp on-screen toast confirmations even with the HUD hidden, and tweak presets/HDR/HUD from the system tray (`--no-tray` to disable).
+  - **Optional Anti-Shimmer Temporal Stabilizer (`Ctrl+Alt+T`)** & **HDR-Aware Live Split-Screen A/B Compare (`Ctrl+Alt+C`)**.
   - **Single Zero-Overhead Scaled Cursor:** Safely hides the duplicate OS hardware cursor via `user32!ShowSystemCursor` (auto-restored by `win32k` on exit/crash) with idle auto-hide (`cursor_idle_hide_sec = 1.5`).
 
 ---
@@ -78,11 +81,20 @@ A native Windows 11 ARM64 C++20, ultra-low-latency, zero-DLL-injection real-time
 | **`npu-quality` SSAA** (`QuickSRNet-Medium Deep INT8`) | `720p → 1440p → 1200p` | `3.53 / 3.67 ms` | **`1.13 ms`** *(1.17 ms)* | **93.0% free** | **267.5 FPS** | **99.9%** |
 | **`npu-quality` SSAA** (`QuickSRNet-Medium Deep INT8`) | `900p → 1800p → 1200p` | `6.19 / 6.35 ms` | **`0.90 ms`** *(1.03 ms)* | **93.8% free** | **155.9 FPS** | **100.0%** |
 
+### Native HDR10 & scRGB vs SDR Overhead (`720p → 1440p SSAA → 1200p`, `npu-quality` Deep INT8, 300 frames)
+
+| Color Pipeline | Capture → NPU → SwapChain | NPU P50 / P95 | **Adreno GPU P50 (Mean)** | **Adreno Free @60** | Throughput | PDH NPU % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **SDR (`BGRA8`)** | `BGRA8 → NPU → BGRA8` | `3.55 / 3.69 ms` | **`0.97 ms`** *(1.04 ms)* | **93.8% free** | **266.0 FPS** | **100.0%** |
+| **Native HDR10 (`PQ Rec.2020`)** | `FP16 scRGB → PQ ST.2084 NPU → R10G10B10A2` | `3.58 / 3.72 ms` | **`0.95 ms`** *(1.02 ms)* | **93.9% free** | **264.3 FPS** | **100.0%** |
+| **Native HDR scRGB (`FP16`)** | `FP16 scRGB → PQ ST.2084 NPU → R16G16B16A16F` | `3.59 / 3.70 ms` | **`1.03 ms`** *(1.11 ms)* | **93.3% free** | **263.7 FPS** | **99.9%** |
+
 ### Heavy 99% AAA 3D GPU Stress Soaks (`--gpu-stress`, v4 `HIGH / prio=4`)
 
 | Stress Workload & Preset | Pipeline Path | **Adreno GPU P50 / P95 (Mean)** | **Adreno Free @60** | Throughput | PDH NPU % | Stability |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **99% `--gpu-stress`** — `npu-sharp` | `900p → 1800p → 1200p` | **`0.76 / 1.28 ms`** *(0.91 ms, P99 `1.40 ms`)* | **94.5% free** | **139.7 FPS** | **97.8%** | `-4.9 MiB` RSS, 0 skips |
+| **99% `--gpu-stress`** — `npu-sharp` (SDR) | `900p → 1800p → 1200p` | **`0.76 / 1.28 ms`** *(0.91 ms, P99 `1.40 ms`)* | **94.5% free** | **139.7 FPS** | **97.8%** | `-4.9 MiB` RSS, 0 skips |
+| **99% `--gpu-stress`** — `npu-sharp` (**HDR10 PQ**) | `900p FP16 → PQ NPU → R10G10B10A2` | **`0.86 / 1.45 ms`** *(1.10 ms)* | **93.4% free** | **143.7 FPS** | **98.1%** | `-4.7 MiB` RSS, 0 skips |
 | **99% `--gpu-stress`** — `npu-quality` (Deep INT8) | `900p → 1800p → 1200p` | **`0.77 / 1.26 ms`** *(0.95 ms)* | **94.3% free** | **123.5 FPS** | **99.2%** | `-4.2 MiB` RSS, 0 skips |
 
 ---
@@ -93,11 +105,12 @@ A native Windows 11 ARM64 C++20, ultra-low-latency, zero-DLL-injection real-time
 Target Windowed/Borderless Game (540p / 720p / 800p / 900p / any resolution)
   │
   ▼ 1. WGC Capture (Direct3D11CaptureFramePool::CreateFreeThreaded, 3 Buffers)
+       SDR: B8G8R8A8_UNORM | HDR: R16G16B16A16_FLOAT linear scRGB (auto-detected via IDXGIOutput6)
        IsBorderRequired=false | IsCursorCaptureEnabled=false | Drop-to-Latest
        Immediate RAII FrameHolder release on GPU Pack completion
   │
-  ▼ 2. 2D Coalesced GPU Pack CS (shaders/pack_rgb8.hlsl -> main_2d, 0.05–0.12 ms)
-       Direct-SRV crop on WGC BGRA8 -> NHWC uint8 RGB8 directly into
+  ▼ 2. 2D Coalesced GPU Pack CS (shaders/pack_rgb8.hlsl -> main_2d / main_2d_hdr_pq, 0.05–0.16 ms)
+       SDR: direct BGRA8 -> NHWC uint8 RGB8 | HDR: scRGB -> Rec.2020 -> PQ ST.2084 + IGN dither -> uint8
        3-slot UMA Zero-Copy DEFAULT+UAV+CPU_ACCESS_READ ring (zero CopyResource)
        Fused into Present's D3D11 command batch -> 1 WDDM GPU submit per frame
   │
@@ -113,13 +126,13 @@ Target Windowed/Borderless Game (540p / 720p / 800p / 900p / any resolution)
   │
   ▼ 5. Zero-Branch Specialized FP16 Present Shader (shaders/upscaler_present.hlsl)
        Adreno TBDR DiscardView + fast-clear bars + viewport-only rasterization
-       PSNpuSsaaFast / PSNpu1To1Fast (0.64 ms) + ratio-adaptive anti-moiré + AMD RCAS
-       -> Single-IGN Triangular Dither -> Hardware-blended PSHudQuad (2 Hz) & PSCursorQuad
+       PSNpuSsaaFast / PSNpu1To1Fast (SDR & zero-extra-cost HDR10 PQ) | PSNpuSsaaFastScrgb (FP16 scRGB)
+       -> AMD RCAS + 8/10-bit IGN Dither -> Paper-White HDR-aware PSHudQuad / OSD Toasts / PSCursorQuad
   │
-  ▼ 6. VBlank-Paced Overlay Present (WDDM HIGH / prio=4 + TDR Auto-Recovery)
+  ▼ 6. VBlank-Paced Overlay Present (SDR / HDR10 G2084_P2020 / scRGB G10_P709 + TDR Auto-Recovery)
        WS_POPUP | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT
        Recordable by default (WDA_NONE; optional --exclude-capture) | DisableProcessWindowsGhosting
-       DXGI_SWAP_EFFECT_FLIP_DISCARD (BufferCount=3, MaxLatency=2) | Present(1, 0) FIFO
+       DXGI_SWAP_EFFECT_FLIP_DISCARD (BufferCount=3, MaxLatency=2) | Present(1, 0) FIFO | SetHDRMetaData
 ```
 
 ---
@@ -143,22 +156,25 @@ ctest --test-dir build -C Release --output-on-failure
 ```powershell
 .\build\Release\npu-play.exe doctor
 .\build\Release\npu-play.exe prepare-models --res 720p,900p
-.\build\Release\npu-play.exe                              # Start hotkey daemon (Ctrl+Alt+S scales focused game)
-.\build\Release\npu-play.exe scale --window "Mad Max"     # Attach immediately by window title
-.\build\Release\npu-play.exe --bench --res 900p --preset npu-quality --frames 300 --gpu-stress
+.\build\Release\npu-play.exe                                  # Start hotkey daemon + tray (auto HDR!)
+.\build\Release\npu-play.exe --preset auto --hdr auto         # Res/Hz-aware preset + automatic HDR10
+.\build\Release\npu-play.exe scale --window "Mad Max"         # Attach immediately by window title/exe
+.\build\Release\npu-play.exe --bench --res 720p --preset npu-quality --hdr hdr10 --frames 300
 ```
 
 | Hotkey (Configurable via `config.toml`) | Action |
 | --- | --- |
 | `Ctrl+Alt+S` | Scale / unscale currently focused game window |
 | `Ctrl+Alt+M` | Cycle preset (`npu-sharp` → `npu-quality` → `npu-anime` → `gpu-sgsr` → `gpu-bicubic`) |
+| `Ctrl+Alt+D` | Cycle HDR pipeline (`auto` → `hdr10` PQ Rec.2020 → `scrgb` FP16 → `off` SDR) |
+| `Ctrl+Alt+P` | Save instant upscaled PNG screenshot (with hue-preserving HDR tone-mapping) |
 | `Ctrl+Alt+T` | Toggle Anti-Shimmer Temporal Stabilizer |
 | `Ctrl+Alt+C` | Toggle Split-Screen A/B Compare (`Ctrl+Alt+Left/Right` slides divider) |
 | `Ctrl+Alt+Up` / `Down` | Adjust AMD FidelityFX RCAS sharpness (`±0.05`) |
-| `Ctrl+Alt+H` | Toggle minimal live Telemetry HUD |
-| `Ctrl+Alt+Esc` | Emergency unscale & exit (cursor clip + overlay guaranteed restored) |
+| `Ctrl+Alt+H` | Cycle live Telemetry HUD (`Full` → `Compact` → `Off`) |
+| `Ctrl+Alt+Esc` | Emergency unscale & exit (cursor clip + overlay + tray guaranteed restored) |
 
-Auto-unscaling also triggers automatically on Alt-Tab, focus loss, game minimize, or target window exit, backed by RAII + `SetConsoleCtrlHandler` + SEH crash guards.
+Auto-unscaling triggers safely on Alt-Tab, focus loss, game minimize, or target window exit — and **Smart Auto-Rescale** (`auto_rescale_on_return = true`) seamlessly re-attaches when you Alt-Tab back into the game, all backed by RAII + `SetConsoleCtrlHandler` + SEH crash guards.
 
 ---
 
